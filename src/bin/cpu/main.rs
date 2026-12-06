@@ -929,6 +929,8 @@ impl App {
         // testing: RT_FOCUS (the search box has the focus: its suggestions show), RT_PICK=<n> (the nth is chosen),
         // RT_RECENT=a;b (recent searches)
         if let Some(v) = env("RT_RECENT") { app.sb.recent = v.split(';').map(String::from).collect(); }
+        // testing: RT_DRAGIMG=<out> with RT_DRAGTRACKS=<id>,<id>.. writes the drag's picture (w, h, premultiplied BGRA)
+        if env("RT_DRAGIMG").is_some() { let t: Vec<u64> = env("RT_DRAGTRACKS").unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect(); if let Some(im) = app.drag_image(&t) { let _ = DeleteObject(im.bmp); } }
         if env("RT_FOCUS").is_some() { app.focus = true; app.sug_refresh(); app.sb.pick = env("RT_PICK").and_then(|v| v.parse().ok()); }
         if app.open.is_some() && app.tab == 0 { app.reveal = true; }
         app.icon = match app.top_style { 0 => icon_paths(30.0, 1.12), 2 => icon_paths(28.0, 1.12), _ => icon_paths(27.0, 1.0) };
@@ -2368,9 +2370,9 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let (x, y) = xy(lp);
                 // far enough with the button held on a row or a cover: the files go out as a system drag (its own
                 // loop, run outside the app)
-                if let Some(Some(paths)) = with_app(|a| a.drag_out(x as f32 / a.s, y as f32 / a.s)) {
+                if let Some(Some((paths, img))) = with_app(|a| a.drag_out(x as f32 / a.s, y as f32 / a.s)) {
                     let _ = ReleaseCapture();
-                    drag::files(hwnd, &paths);
+                    drag::files(hwnd, &paths, img);
                     with_app(|a| { a.drag = None; let _ = a.render(); });
                     repaint(hwnd);
                     return LRESULT(0);
