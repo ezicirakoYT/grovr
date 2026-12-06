@@ -6,7 +6,7 @@ use library::List;
 /// The play bar's geometry (DIPs), shared by drawing and hit-testing. Icons are (left x, centre y).
 struct BarL {
     by: f32, tr_y: f32, prev_c: f32, pp_c: f32, next_c: f32,
-    shuf: (f32, f32), rep: (f32, f32), heart: Option<(f32, f32)>, stars: Option<(f32, f32)>,
+    shuf: (f32, f32), rep: (f32, f32), dj: (f32, f32), heart: Option<(f32, f32)>, stars: Option<(f32, f32)>,
     title: (f32, f32, f32, f32), album: (f32, f32, f32, f32),
     seek_l: f32, seek_r: f32, sy: f32,
     /// elapsed and total either at the seek line's two ends, or together ("0:15 / 7:40") in one box
@@ -41,7 +41,7 @@ impl App {
                 let room = stars_l - 30.0 > seek_r + 70.0;
                 let heart = if room { (stars_l - 30.0, cy) } else { (spk.0 - 40.0, cy) };
                 let tx1 = cx - half - 70.0;
-                BarL { by, tr_y, prev_c: cx - 46.0, pp_c: cx, next_c: cx + 46.0, shuf: (cx - 102.0, tr_y), rep: (cx + 82.0, tr_y),
+                BarL { by, tr_y, prev_c: cx - 46.0, pp_c: cx, next_c: cx + 46.0, shuf: (cx - 102.0, tr_y), rep: (cx + 82.0, tr_y), dj: (cx + 120.0, tr_y),
                     heart: Some(heart), stars: room.then_some((stars_l, cy)),
                     title: (tl, by + 17.0, tx1, by + 37.0), album: (tl, by + 36.0, tx1, by + 54.0),
                     seek_l, seek_r, sy, t_ends: Some(((seek_l - 60.0, seek_l - 12.0), (seek_r + 12.0, seek_r + 60.0))), t_both: None,
@@ -55,7 +55,7 @@ impl App {
                 let room = stars_l - 30.0 - 100.0 > cx + 120.0;
                 let heart_x = if room { stars_l - 30.0 } else { spk.0 - 40.0 };
                 let tx1 = cx - 130.0;
-                BarL { by, tr_y, prev_c: cx - 46.0, pp_c: cx, next_c: cx + 46.0, shuf: (cx - 102.0, tr_y), rep: (cx + 82.0, tr_y),
+                BarL { by, tr_y, prev_c: cx - 46.0, pp_c: cx, next_c: cx + 46.0, shuf: (cx - 102.0, tr_y), rep: (cx + 82.0, tr_y), dj: (cx + 120.0, tr_y),
                     heart: Some((heart_x, tr_y)), stars: room.then_some((stars_l, tr_y)),
                     title: (tl, by + 18.0, tx1, by + 38.0), album: (tl, by + 37.0, tx1, by + 55.0),
                     seek_l: 0.0, seek_r: w, sy: by + 1.5, t_ends: None, t_both: Some((heart_x - 112.0, heart_x - 16.0, tr_y)),
@@ -67,14 +67,15 @@ impl App {
                 let (prev_c, pp_c, next_c) = (BAR + 42.0, BAR + 92.0, BAR + 142.0);
                 let rep = (spk.0 - 38.0, cy);
                 let shuf = (rep.0 - 38.0, cy);
+                let dj = (shuf.0 - 38.0, cy);
                 let x0 = next_c + 40.0;
-                let x1 = shuf.0 - 44.0; // the block fills the width up to the right-hand group (MusicBee's sizing)
+                let x1 = dj.0 - 44.0; // the block fills the width up to the right-hand group (MusicBee's sizing)
                 let room = x1 - x0 > 440.0;
                 let time_l = x1 - 84.0;
                 let stars_l = time_l - 18.0 - 83.0;
                 let heart_x = if room { stars_l - 28.0 } else { time_l - 30.0 };
                 let ry = by + 23.0;
-                BarL { by, tr_y: cy, prev_c, pp_c, next_c, shuf, rep,
+                BarL { by, tr_y: cy, prev_c, pp_c, next_c, shuf, rep, dj,
                     heart: Some((heart_x, ry)), stars: room.then_some((stars_l, ry)),
                     title: (x0, by + 13.0, heart_x - 16.0, by + 33.0), album: (x0, by + 32.0, x1, by + 50.0),
                     seek_l: x0, seek_r: x1, sy: by + 58.0, t_ends: None, t_both: Some((time_l, x1, ry)),
@@ -161,6 +162,7 @@ impl App {
             }
             draw_icon(&mut pm, &ic.shuffle, b.shuf.0, b.shuf.1 - 10.0, 20.0, act(self.shuffle), s);
             draw_icon(&mut pm, &ic.repeat, b.rep.0, b.rep.1 - 10.0, 20.0, act(self.repeat > 0), s);
+            draw_icon(&mut pm, dj_icon(), b.dj.0, b.dj.1 - 10.0, 20.0, act(self.autodj), s);
             draw_icon(&mut pm, &ic.speaker, b.spk.0, b.spk.1 - 10.0, 20.0, if self.muted { 0x565656 } else { ICON }, s);
             let vy = b.spk.1;
             line(&mut pm, b.vol_l, vy, b.vol_r, vy, 0x3a3a3a, 2.0);
@@ -242,7 +244,7 @@ impl App {
         if let Some((x, y)) = b.stars { for k in 0..5u8 { self.hit((x + k as f32 * 17.0 - 1.0, y - 10.0, 17.0, 20.0), Click::Star(k + 1)); } }
         // a generous target (the edge line's reaches a little above the bar)
         self.hit((b.seek_l - 10.0, b.sy - 12.0, b.seek_r - b.seek_l + 20.0, 24.0), Click::Seek);
-        for (r, c) in [(b.shuf, Click::Shuffle), (b.rep, Click::Repeat), (b.spk, Click::Mute), (b.lyr, Click::Lyrics), (b.q, Click::Queue), (b.eq, Click::EqPane)] {
+        for (r, c) in [(b.shuf, Click::Shuffle), (b.rep, Click::Repeat), (b.dj, Click::AutoDj), (b.spk, Click::Mute), (b.lyr, Click::Lyrics), (b.q, Click::Queue), (b.eq, Click::EqPane)] {
             self.hit((r.0 - 4.0, r.1 - 14.0, 28.0, 28.0), c);
         }
         self.hit((b.vol_l - 8.0, b.spk.1 - 9.0, b.vol_r - b.vol_l + 16.0, 18.0), Click::Vol);
@@ -274,12 +276,26 @@ impl App {
     }
     fn has_sort(&self) -> bool { self.tab == 0 }
 
+    /// A tab's label and font in the bar's look (RT_TABS while choosing: a caps, b caps with a line under the page
+    /// shown, c pills, d the page's name large).
+    fn tab_label(&self, k: usize) -> (Vec<u16>, usize, bool) {
+        let (tab, name) = TABS[k];
+        let on = tab == self.tab;
+        match self.tab_style { 2 => (w16(name), F_SEMI, false), 3 => (w16(name), if on { F_SECTION } else { F_BODY }, false), _ => (w16(&name.to_uppercase()), F_TAB, true) }
+    }
     pub(crate) unsafe fn measure_top(&mut self) {
-        let widths: Vec<f32> = ["ALBUMS", "ARTISTS", "FOLDERS", "TRACKS", "PLAYLISTS"].iter().map(|n| self.text_w(&w16(n), F_TAB)).collect();
         self.tab_x.clear();
         self.brand_w = self.text_w(&w16("Grovr"), F_BAR_TITLE);
         let mut x = match self.top_style { 0 => 52.0, 2 => 64.0, _ => 40.0 + self.brand_w + 26.0 };
-        for tw in widths { self.tab_x.push((x, x + tw + 20.0)); x += tw + 26.0; }
+        for k in 0..TABS.len() {
+            let (s, f, _) = self.tab_label(k);
+            let tw = self.text_w(&s, f);
+            match self.tab_style {
+                2 => { self.tab_x.push((x, x + tw + 28.0)); x += tw + 28.0 + 4.0; }
+                3 => { self.tab_x.push((x, x + tw + 20.0)); x += tw + 20.0 + 4.0; }
+                _ => { self.tab_x.push((x, x + tw + 20.0)); x += tw + 26.0; }
+            }
+        }
         let count = self.count_label().map(|c| self.text_w(&w16(&c), F_SMALL)).unwrap_or(0.0);
         self.head_w = (count, self.text_w(&w16("Sort"), F_SMALL), self.text_w(&w16(SORTS[self.sort]), F_SMALL), 0.0);
     }
@@ -340,9 +356,22 @@ impl App {
         }
         self.draw_search(Some(texts));
         if self.top_style == 1 { texts.push(Text { s: w16("Grovr"), font: F_BAR_TITLE, r: (40.0, 0.0, 40.0 + self.brand_w + 4.0, TOP), color: T1, right: false, spacing: false }); }
-        for (i, name) in ["ALBUMS", "ARTISTS", "FOLDERS", "TRACKS", "PLAYLISTS"].iter().enumerate() {
-            let c = if i == self.tab { T1 } else { T3 };
-            texts.push(Text { s: w16(name), font: F_TAB, r: (self.tab_x[i].0 + 10.0, 0.0, self.tab_x[i].1 + 10.0, TOP), color: c, right: false, spacing: true });
+        for k in 0..TABS.len() {
+            let (label, font, spaced) = self.tab_label(k);
+            let on = TABS[k].0 == self.tab;
+            let (a, b) = self.tab_x[k];
+            let tw = self.text_w(&label, font);
+            match self.tab_style {
+                2 => {
+                    if on { self.rrect(a, TY - 13.0, b, TY + 13.0, 13.0, 0x262626, 255); }
+                    texts.push(Text { s: label, font, r: (a, 0.0, b, TOP), color: if on { T1 } else { T2 }, right: false, spacing: false }.centered(tw));
+                }
+                3 => texts.push(Text { s: label, font, r: (a + 10.0, if on { -1.0 } else { 1.0 }, b + 10.0, TOP), color: if on { T1 } else { T3 }, right: false, spacing: false }),
+                _ => {
+                    if on && self.tab_style == 1 { self.rrect(a + 10.0, TOP - 3.0, a + 10.0 + tw, TOP - 1.0, 1.0, T1, 255); }
+                    texts.push(Text { s: label, font, r: (a + 10.0, 0.0, b + 10.0, TOP), color: if on { T1 } else { T3 }, right: false, spacing: spaced });
+                }
+            }
         }
         // the page's count after the tabs, the sort control before shuffle (and the measuring readout between them)
         let count_r = tabs_end + 24.0 + self.head_w.0;
@@ -361,7 +390,7 @@ impl App {
         self.hit((0.0, 0.0, w, TOP), Click::Block);
         self.hit(self.logo_hit(), Click::AppMenu);
         if show_count && self.tab != 2 { self.hit((tabs_end + 16.0, 4.0, count_r - tabs_end - 8.0, TOP - 8.0), Click::Goto); } // the count: click to go to a row
-        for i in 0..self.tab_x.len() { let (a, b) = self.tab_x[i]; self.hit((a, 0.0, b - a, TOP), Click::Tab(i)); }
+        for k in 0..self.tab_x.len() { let (a, b) = self.tab_x[k]; self.hit((a, 0.0, b - a, TOP), Click::Tab(TABS[k].0)); }
         if self.has_sort() { self.hit((sort_l - 8.0, 4.0, self.sort_w() + 12.0, TOP - 8.0), Click::Sort); }
         self.hit((sl, TY - 13.0, sr - sl, 26.0), Click::Search);
         if !self.query.is_empty() { self.hit((sr - 30.0, TY - 13.0, 30.0, 26.0), Click::SearchClear); }
@@ -404,4 +433,10 @@ impl App {
         }
         LRESULT(HTCLIENT as isize)
     }
+}
+
+/// Auto DJ's mark: an endless loop (∞), the mix that never ends.
+fn dj_icon() -> &'static crate::icons::Icon {
+    static I: std::sync::OnceLock<crate::icons::Icon> = std::sync::OnceLock::new();
+    I.get_or_init(|| crate::icons::stroke("M12 12c-1.8-2.3-3.3-3.5-5-3.5a3.5 3.5 0 0 0 0 7c1.7 0 3.2-1.2 5-3.5s3.3-3.5 5-3.5a3.5 3.5 0 0 1 0 7c-1.7 0-3.2-1.2-5-3.5z", 1.6, 24.0))
 }

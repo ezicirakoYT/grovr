@@ -10,6 +10,13 @@ fn num(s: &str) -> u32 { s.trim().chars().take_while(|c| c.is_ascii_digit()).col
 fn db(s: &str) -> Option<f32> { s.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace()).trim().parse().ok() }
 
 /// One tag value into Info, by its (case-insensitive) key; the first value of a key wins.
+/// ID3 frames that symphonia files as a date but that hold no year: TDAT (day and month, "2801"), TIME (hour and
+/// minute), TRDA (free text), and ID3v2.2's TDA / TIM / TRD.
+pub fn not_a_year(frame: &str) -> bool {
+    let k = frame.to_ascii_uppercase();
+    k.starts_with("TDA") || k.starts_with("TIM") || k.starts_with("TRD")
+}
+
 pub fn set(i: &mut Info, key: &str, v: &str) {
     let v = v.trim();
     if v.is_empty() { return; }
@@ -19,8 +26,10 @@ pub fn set(i: &mut Info, key: &str, v: &str) {
         "artist" => first(&mut i.artist),
         "album" => first(&mut i.album),
         "album artist" | "albumartist" => first(&mut i.album_artist),
-        // a year only when it looks like one (ID3's TDAT day-month "2801" also arrives as a date)
-        "year" | "date" | "originaldate" => if i.year.is_empty() { let y: String = v.chars().take(4).collect(); if y.len() == 4 && y.parse::<u32>().map_or(false, |n| (1000..=2100).contains(&n)) { i.year = y } },
+        // a year only when it looks like one (ID3's day-month TDAT and TIME are kept out by not_a_year); a tagged
+        // future year ("2138") stays as tagged
+        "year" | "date" | "originaldate" => if i.year.is_empty() { let y: String = v.chars().take(4).collect(); if y.len() == 4 && y.parse::<u32>().map_or(false, |n| n >= 1000) { i.year = y } },
+        "genre" | "tcon" | "\u{a9}gen" => first(&mut i.genre),
         "track" | "tracknumber" => if i.track == 0 { i.track = num(v) },
         "disc" | "discnumber" => if i.disc == 0 { i.disc = num(v) },
         "replaygain_track_gain" => i.rg_track_gain = i.rg_track_gain.or(db(v)),
@@ -98,7 +107,12 @@ pub fn id3v2_at(path: &Path, offset: u64, i: &mut Info) -> bool {
     let mut b = MetadataBuilder::new();
     if symphonia_metadata::id3v2::read_id3v2(&mut mss, &mut b).is_err() { return false; }
     let md = b.metadata();
-    for t in md.tags() {
+    // the release date before an original-release date (TORY/TDOR), whichever comes first in the tag: the year is
+    // the real date's when there is one
+    let mut tags: Vec<_> = md.tags().iter().collect();
+    tags.sort_by_key(|t| t.std_key == Some(StandardTagKey::OriginalDate));
+    for t in tags {
+        if t.std_key == Some(StandardTagKey::Date) && not_a_year(&t.key) { continue; }
         let v = t.value.to_string();
         let key = match t.std_key {
             Some(StandardTagKey::TrackTitle) => "title",
@@ -107,6 +121,7 @@ pub fn id3v2_at(path: &Path, offset: u64, i: &mut Info) -> bool {
             Some(StandardTagKey::AlbumArtist) => "albumartist",
             Some(StandardTagKey::Date | StandardTagKey::OriginalDate) => "date",
             Some(StandardTagKey::TrackNumber) => "tracknumber",
+            Some(StandardTagKey::Genre) => "genre",
             Some(StandardTagKey::DiscNumber) => "discnumber",
             Some(StandardTagKey::ReplayGainTrackGain) => "replaygain_track_gain",
             Some(StandardTagKey::ReplayGainTrackPeak) => "replaygain_track_peak",

@@ -239,6 +239,7 @@ pub fn probe(path: &Path) -> Option<Info> {
             b"IART" => "artist",
             b"IPRD" => "album",
             b"ICRD" => "date",
+            b"IGNR" => "genre",
             b"ITRK" | b"IPRT" => "tracknumber",
             _ => continue,
         };

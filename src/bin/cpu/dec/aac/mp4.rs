@@ -227,6 +227,9 @@ fn ilst(b: &[u8], m: &mut Mp4, keys: &[String]) {
             b"\xa9day" => tags::set(i, "date", &text()),
             b"trkn" => if val.len() >= 4 && i.track == 0 { i.track = be16(val, 2) as u32 },
             b"disk" => if val.len() >= 4 && i.disc == 0 { i.disc = be16(val, 2) as u32 },
+            b"\xa9gen" => tags::set(i, "genre", &text()),
+            // iTunes' older numbered genre: ID3's list, counted from 1 (the scanner names "(n)")
+            b"gnre" => if val.len() >= 2 && be16(val, 0) > 0 { tags::set(i, "genre", &format!("({})", be16(val, 0) - 1)) },
             b"covr" => if i.art.is_none() && (ty == 13 || ty == 14 || ty == 0 || ty == 27) && !val.is_empty() { i.art = Some(val.to_vec()) },
             b"----" => {
                 let name = boxes(item).into_iter().find(|x| &x.0 == b"name").map(|x| String::from_utf8_lossy(x.1.get(4..).unwrap_or(&[])).to_string()).unwrap_or_default();

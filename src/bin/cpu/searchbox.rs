@@ -17,7 +17,7 @@ const MARK_A: u8 = 46;
 
 /// One line of the suggestions.
 #[derive(Clone, PartialEq, Debug)]
-pub(crate) enum Sug { Recent(String), Artist(u64), Album(u64), Track(u64), Lyric(u64, String), All }
+pub(crate) enum Sug { Recent(String), Artist(u64), Album(u64), Track(u64), Lyric(u64, String), All, Save }
 
 #[derive(Default)]
 pub(crate) struct SearchState {
@@ -47,7 +47,7 @@ impl SearchState {
     }
 }
 
-unsafe fn clip_get() -> Option<Vec<u16>> {
+pub(crate) unsafe fn clip_get() -> Option<Vec<u16>> {
     OpenClipboard(None).ok()?;
     let r = (|| {
         let h = GetClipboardData(CF_UNICODETEXT).ok()?;
@@ -63,7 +63,7 @@ unsafe fn clip_get() -> Option<Vec<u16>> {
     let _ = CloseClipboard();
     r
 }
-unsafe fn clip_set(s: &[u16]) {
+pub(crate) unsafe fn clip_set(s: &[u16]) {
     // no owner window: emptying the clipboard then sends nothing back to ours mid-update
     if OpenClipboard(None).is_err() { return; }
     let _ = EmptyClipboard();
@@ -372,7 +372,7 @@ impl App {
         let mut groups = vec![artists, albums, tracks, lyrics];
         groups.sort_by_key(|g| score(g)); // stable: ties keep artists, albums, songs, lyrics
         for g in groups { self.sb.items.extend(g); }
-        if !self.sb.items.is_empty() { self.sb.items.push(Sug::All); }
+        if !self.sb.items.is_empty() { self.sb.items.push(Sug::All); self.sb.items.push(Sug::Save); }
     }
     /// What choosing a suggestion does.
     pub(crate) fn sug_go(&mut self, i: usize) -> bool {
@@ -384,6 +384,7 @@ impl App {
             self.commit_recent();
             return true;
         }
+        if item == Sug::Save { let q = String::from_utf16_lossy(&self.query); self.commit_recent(); self.pl_save_search(&q); self.focus = false; self.sb.shut = true; return true; }
         if item != Sug::All { self.commit_recent(); }
         unsafe { let _ = KillTimer(self.hwnd, 4); }
         if self.sb.made_for.as_deref() != Some(&self.query[..]) { self.apply_query(); }
@@ -426,7 +427,7 @@ impl App {
     pub(crate) fn in_sug_panel(&self, x: f32, y: f32) -> bool { self.sb.panel.is_some_and(|(l, t, r, b)| x >= l && x < r && y >= t && y < b) }
 
     /// A small square cover (rounded), or the disc mark when the album has none.
-    unsafe fn small_cover(&mut self, album: u64, x: f32, y: f32, size: f32) {
+    pub(crate) unsafe fn small_cover(&mut self, album: u64, x: f32, y: f32, size: f32) {
         let s = self.s;
         let px = (size * s).round() as u32;
         let (l, t) = ((x * s).round(), (y * s).round());
@@ -512,7 +513,7 @@ impl App {
                 let k = match it { Sug::Artist(_) => "Artists", Sug::Album(_) => "Albums", Sug::Track(_) => "Songs", Sug::Lyric(..) => "In lyrics", _ => "" };
                 if style != 1 && !k.is_empty() && k != kind { lines.push(Line::Head(k)); }
                 kind = k;
-                lines.push(Line::Item(i, if *it == Sug::All { 38.0 } else { row_h }));
+                lines.push(Line::Item(i, if matches!(it, Sug::All | Sug::Save) { 38.0 } else { row_h }));
             }
         }
         let lh = |l: &Line| match l { Line::Head(_) => 28.0, Line::Item(_, h) => *h, Line::Top(_) => 92.0, Line::Note(..) => 64.0, Line::Hint => 40.0 };
@@ -587,6 +588,12 @@ impl App {
                             texts.push(Text { s: w16(&format!("See all results for \u{201c}{}\u{201d}", String::from_utf16_lossy(&self.query).trim())), font: F_BODY, r: (ax + 26.0, y, rx - 60.0, y + h), color: T2, right: false, spacing: false });
                             self.icon(&self.ic.search, ax + 2.0, y + (h - 14.0) / 2.0, 14.0, T3);
                             texts.push(Text { s: w16("Enter"), font: F_SMALL12, r: (rx - 60.0, y, rx - 10.0, y + h), color: T3, right: true, spacing: false });
+                            y += h; continue;
+                        }
+                        Sug::Save => {
+                            texts.push(Text { s: w16("Save as smart playlist"), font: F_BODY, r: (ax + 26.0, y, rx - 60.0, y + h), color: T2, right: false, spacing: false });
+                            self.rrect(ax + 3.0, y + h / 2.0 - 0.75, ax + 15.0, y + h / 2.0 + 0.75, 0.5, T3, 255);
+                            self.rrect(ax + 8.25, y + h / 2.0 - 6.0, ax + 9.75, y + h / 2.0 + 6.0, 0.5, T3, 255);
                             y += h; continue;
                         }
                         Sug::Artist(a) => {

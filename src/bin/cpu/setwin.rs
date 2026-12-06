@@ -93,7 +93,7 @@ impl App {
         let act = match c {
             Click::AddFolder => Some(SetAct::PickFolder),
             Click::ChooseBg => Some(SetAct::PickPicture),
-            Click::RemoveFolder(i) => { if (i as usize) < self.prefs.folders.len() && self.prefs.folders.len() > 1 { self.prefs.folders.remove(i as usize); self.start_scan(); } Some(SetAct::Redraw) }
+            Click::RemoveFolder(i) => { if (i as usize) < self.prefs.folders.len() && self.prefs.folders.len() > 1 { self.prefs.folders.remove(i as usize); self.start_scan(); self.watch_folders(); } Some(SetAct::Redraw) }
             Click::Rescan => { self.start_scan(); Some(SetAct::Redraw) }
             Click::Pick(2) => {
                 self.prefs.bg = (self.prefs.bg + 1) % 3;
@@ -110,7 +110,13 @@ impl App {
     }
 
     pub(crate) fn add_folder(&mut self, p: String) {
-        if !self.prefs.folders.iter().any(|f| f.eq_ignore_ascii_case(&p)) { self.prefs.folders.push(p); self.start_scan(); }
+        if !self.prefs.folders.iter().any(|f| f.eq_ignore_ascii_case(&p)) { self.prefs.folders.push(p); self.start_scan(); self.watch_folders(); }
+    }
+    /// The music folders are watched for changes (watch.rs), from now on these ones.
+    pub(crate) fn watch_folders(&self) {
+        if std::env::var("RT_BENCH").is_ok() { return; }
+        let f: Vec<PathBuf> = self.prefs.folders.iter().map(PathBuf::from).collect();
+        crate::watch::start(self.hwnd, &f, &self.lib.dir);
     }
 
     /// Scans the music folders on a thread of its own; the window swaps the new library in when it's done.
@@ -201,7 +207,10 @@ impl App {
 }
 
 /// A folder (folders = true) or a picture, from the standard Windows dialog.
-pub unsafe fn pick_path(owner: HWND, folder: bool) -> Option<String> {
+/// A picture file (the tag editor's cover), under its own title.
+pub unsafe fn pick_picture(owner: HWND, title: PCWSTR) -> Option<String> { pick_titled(owner, false, Some(title)) }
+pub unsafe fn pick_path(owner: HWND, folder: bool) -> Option<String> { pick_titled(owner, folder, None) }
+unsafe fn pick_titled(owner: HWND, folder: bool, title: Option<PCWSTR>) -> Option<String> {
     let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
     let mut o = d.GetOptions().ok()?;
     o |= FOS_FORCEFILESYSTEM;
@@ -210,7 +219,7 @@ pub unsafe fn pick_path(owner: HWND, folder: bool) -> Option<String> {
         let _ = d.SetFileTypes(&f);
     }
     d.SetOptions(o).ok()?;
-    let _ = d.SetTitle(if folder { w!("Add a music folder") } else { w!("Choose a background picture") });
+    let _ = d.SetTitle(title.unwrap_or(if folder { w!("Add a music folder") } else { w!("Choose a background picture") }));
     d.Show(owner).ok()?;
     let item = d.GetResult().ok()?;
     let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;

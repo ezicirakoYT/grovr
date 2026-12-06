@@ -3,8 +3,11 @@
 //! like hearts. The Playlists tab: the list on the left (the Artists tab's), the chosen playlist's tracks on the right
 //! (the Tracks tab's table); "Add to playlist" in every track's right-click menu; names typed in place, the way the
 //! search box takes them (a buffer and a caret, no edit control, no dialog).
+//! Above them, lists the library makes itself (smart lists: recently added, most played…; and, when they hold
+//! something, the library-health lists: missing tags, no cover, possible duplicates, unreadable files), and saved
+//! searches (a playlist whose tracks are a search's, always up to date). Those can be played and queued, not edited.
 use crate::*;
-use library::norm;
+use library::{norm, Smart};
 use rusqlite::{params, Connection};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -32,9 +35,19 @@ CREATE TABLE IF NOT EXISTS playlist_tracks(playlist INTEGER, chunk INTEGER, ids 
 /// row or two, and taking a track out near the top of a long playlist rewrites a few rows, not every position after it.
 const CHUNK: u64 = 1024;
 
-/// A playlist as the list shows it. src: the .m3u it was read from ("" for the user's own).
+/// A playlist as the list shows it. src: the .m3u it was read from ("" for the user's own; "search:…" a saved search).
 #[derive(Clone)]
-pub(crate) struct PlRow { pub id: u64, pub name: String, pub n: u64, pub src: String }
+pub(crate) struct PlRow { pub id: u64, pub name: String, pub n: u64, pub src: String, pub kind: Kind }
+/// What a list is: the user's (or an imported .m3u), a smart list, a saved search, the scan's unreadable files.
+#[derive(Clone, PartialEq)]
+pub(crate) enum Kind { User, Smart(Smart), Search(String), Unreadable }
+/// Ids of the lists the library makes (far above any playlist's).
+const SMART_ID: u64 = 1 << 40;
+const UNREADABLE_ID: u64 = SMART_ID + 100;
+/// The most tracks a made list holds.
+const MADE_MAX: u64 = 100_000;
+/// A line of the list: a heading, "New playlist", or a list.
+enum Entry { Head(&'static str), New, Pl(PlRow) }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum PlClick { Row(u64), New, Play, Field }
@@ -58,24 +71,33 @@ pub(crate) struct PlState {
     test_sub: bool,             // RT_PLSUB: the bench shows the submenu open
     fits: RefCell<HashMap<(Vec<u16>, usize, u32), Vec<u16>>>, // names shortened in the middle, by (name, font, width)
     secs: RefCell<HashMap<u64, f64>>, // playlists' total lengths, summed when shown
+    made: RefCell<HashMap<u64, Rc<Vec<u64>>>>, // the made lists' tracks (smart, saved searches), until something changes
 }
 impl PlState {
     pub(crate) fn new() -> PlState {
         let env = |k: &str| std::env::var(k).ok();
-        let mut st = PlState { rows: RefCell::default(), sel: env("RT_PL").and_then(|v| v.parse().ok()), edit: None, sub: false, ctx_pl: None, ctx_row: None, drag: None, ready: false, test_sub: env("RT_PLSUB").is_some(), fits: RefCell::default(), secs: RefCell::default() };
+        let mut st = PlState { rows: RefCell::default(), sel: env("RT_PL").and_then(|v| v.parse().ok()), edit: None, sub: false, ctx_pl: None, ctx_row: None, drag: None, ready: false, test_sub: env("RT_PLSUB").is_some(), fits: RefCell::default(), secs: RefCell::default(), made: RefCell::default() };
         if env("RT_PLRENAME").is_some() { st.edit = Some(Edit { target: Target::Rename(u64::MAX), text: Vec::new(), caret: 0, sel_all: false, t: Instant::now() }); }
         st
     }
 }
 
 /// Icons of this page, made once (their addresses key the icon sprite cache).
-struct Icons { list: icons::Icon, plus: icons::Icon, more: icons::Icon }
+struct Icons { list: icons::Icon, plus: icons::Icon, more: icons::Icon, added: icons::Icon, most: icons::Icon, recent: icons::Icon, never: icons::Icon, heart: icons::Icon, star: icons::Icon, warn: icons::Icon, search: icons::Icon }
 fn ics() -> &'static Icons {
     static I: std::sync::OnceLock<Icons> = std::sync::OnceLock::new();
     I.get_or_init(|| Icons {
         list: icons::stroke("M3.5 6.5h11M3.5 11.5h11M3.5 16.5h6.5", 1.6, 24.0).no_round_join().with(icons::stroke("M19.5 17.2V8.2l2.2.9", 1.5, 24.0)).with(icons::circle(17.4, 17.4, 2.2, None, 24.0)),
         plus: icons::stroke("M12 5.5v13M5.5 12h13", 1.6, 24.0),
         more: icons::stroke("M3.8 2l3 3-3 3", 1.3, 10.0),
+        added: icons::stroke("M12 4v10M8 10.5l4 3.8 4-3.8M5 19.5h14", 1.6, 24.0),
+        most: icons::stroke("M5.5 19V13M10 19V8M14.5 19V11M19 19V5.5", 1.7, 24.0),
+        recent: icons::circle(12.0, 12.0, 8.0, Some(1.6), 24.0).with(icons::stroke("M12 7.8V12l3 2", 1.6, 24.0)),
+        never: icons::circle(12.0, 12.0, 8.0, Some(1.6), 24.0).with(icons::stroke("M6.4 6.4l11.2 11.2", 1.6, 24.0)),
+        heart: icons::stroke("M12 19.5s-7-4.3-7-9.4A3.9 3.9 0 0 1 12 8a3.9 3.9 0 0 1 7 2.1c0 5.1-7 9.4-7 9.4z", 1.6, 24.0),
+        star: icons::stroke("M12 4.5l2.3 4.8 5.2.7-3.8 3.6.9 5.2L12 16.3l-4.6 2.5.9-5.2-3.8-3.6 5.2-.7z", 1.5, 24.0),
+        warn: icons::stroke("M12 4.8L20.5 19H3.5zM12 10v4.2M12 16.6v.1", 1.6, 24.0),
+        search: icons::circle(10.5, 10.5, 5.8, Some(1.6), 24.0).with(icons::stroke("M14.8 14.8l4.7 4.7", 1.6, 24.0)),
     })
 }
 
@@ -86,7 +108,11 @@ fn load(db: &Connection) -> Vec<PlRow> {
     // the counts from the rows' sizes (the lengths, which only the playlist on show needs, are summed apart)
     db.prepare("SELECT p.id, p.name, p.src, (SELECT coalesce(sum(length(pt.ids)), 0) / 4 FROM playlist_tracks pt WHERE pt.playlist = p.id) FROM playlists p
             WHERE p.hidden = 0 ORDER BY p.name COLLATE NOCASE, p.id")
-        .and_then(|mut s| s.query_map([], |r| Ok(PlRow { id: r.get::<_, i64>(0)? as u64, name: r.get(1)?, src: r.get::<_, Option<String>>(2)?.unwrap_or_default(), n: r.get::<_, i64>(3)? as u64 }))?.collect())
+        .and_then(|mut s| s.query_map([], |r| {
+            let src = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let kind = match src.strip_prefix("search:") { Some(q) => Kind::Search(q.to_string()), None => Kind::User };
+            Ok(PlRow { id: r.get::<_, i64>(0)? as u64, name: r.get(1)?, src, n: r.get::<_, i64>(3)? as u64, kind })
+        })?.collect())
         .unwrap_or_default()
 }
 fn unpack(b: &[u8], out: &mut Vec<u64>) { out.extend(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64)); }
@@ -151,13 +177,34 @@ impl App {
         let _ = self.lib.db.execute_batch(SCHEMA);
         if self.pl.sel.is_none() { self.pl.sel = self.lib.load_state().get("playlist").and_then(|v| v.parse().ok()); }
     }
+    /// Every list: the made ones first (their counts known), then the playlists (saved searches counted too).
     fn pl_all(&self) -> Rc<Vec<PlRow>> {
         if let Some(r) = &*self.pl.rows.borrow() { return r.clone(); }
-        let r = Rc::new(load(&self.lib.db));
+        let mut v: Vec<PlRow> = Smart::ALL.iter().enumerate().map(|(k, &sm)| {
+            let id = SMART_ID + k as u64;
+            PlRow { id, name: sm.name().into(), n: self.made(id, &Kind::Smart(sm)).len() as u64, src: String::new(), kind: Kind::Smart(sm) }
+        }).filter(|r| !matches!(r.kind, Kind::Smart(sm) if sm.health() && r.n == 0)).collect();
+        let bad = self.lib.problems().len() as u64;
+        if bad > 0 { v.push(PlRow { id: UNREADABLE_ID, name: "Unreadable files".into(), n: bad, src: String::new(), kind: Kind::Unreadable }); }
+        for mut r in load(&self.lib.db) {
+            if let Kind::Search(_) = &r.kind { r.n = self.made(r.id, &r.kind.clone()).len() as u64; }
+            v.push(r);
+        }
+        let r = Rc::new(v);
         *self.pl.rows.borrow_mut() = Some(r.clone());
         r
     }
+    /// A made list's tracks (cached until something changes).
+    fn made(&self, id: u64, kind: &Kind) -> Rc<Vec<u64>> {
+        if let Some(v) = self.pl.made.borrow().get(&id) { return v.clone(); }
+        let v = Rc::new(match kind { Kind::Smart(sm) => self.lib.smart(*sm, MADE_MAX), Kind::Search(q) => self.lib.query_tracks(q, MADE_MAX), _ => Vec::new() });
+        self.pl.made.borrow_mut().insert(id, v.clone());
+        v
+    }
     fn pl_changed(&self) { *self.pl.rows.borrow_mut() = None; self.pl.secs.borrow_mut().clear(); }
+    /// Plays, hearts or stars changed: the smart lists are made again when next shown.
+    pub(crate) fn pl_smart_changed(&self) { self.pl.made.borrow_mut().clear(); self.pl_changed(); }
+    fn kind_of(&self, id: u64) -> Kind { self.pl_all().iter().find(|r| r.id == id).map(|r| r.kind.clone()).unwrap_or(Kind::User) }
     /// Tracks went into a playlist (`plus`) or out of it: its row and total time are patched (nothing is read again).
     fn pl_patch(&self, id: u64, plus: bool, tracks: &[u64]) {
         let (dn, ds) = (tracks.len() as i64, total_secs(&self.lib.db, tracks));
@@ -180,15 +227,38 @@ impl App {
         if words.is_empty() { return (*all).clone(); }
         all.iter().filter(|r| { let n = norm(&r.name); words.iter().all(|w| n.contains(w.as_str())) }).cloned().collect()
     }
-    /// The playlist the page shows: the chosen one if it's in the list, else the first.
+    /// The list the page shows: the chosen one if it's in the list, else the first playlist, else the first list.
     fn pl_cur(&self) -> Option<PlRow> {
         let shown = self.pl_shown();
-        shown.iter().find(|r| Some(r.id) == self.pl.sel).or(shown.first()).cloned()
+        shown.iter().find(|r| Some(r.id) == self.pl.sel).or(shown.iter().find(|r| matches!(r.kind, Kind::User | Kind::Search(_)))).or(shown.first()).cloned()
+    }
+    /// The left list's lines: the smart lists, the health lists, then "New playlist" and the playlists.
+    fn pl_entries(&self) -> Vec<Entry> {
+        let shown = self.pl_shown();
+        let mut out = Vec::new();
+        let smart: Vec<&PlRow> = shown.iter().filter(|r| matches!(r.kind, Kind::Smart(s) if !s.health())).collect();
+        if !smart.is_empty() { out.push(Entry::Head("SMART LISTS")); out.extend(smart.into_iter().cloned().map(Entry::Pl)); }
+        let health: Vec<&PlRow> = shown.iter().filter(|r| matches!(r.kind, Kind::Smart(s) if s.health()) || r.kind == Kind::Unreadable).collect();
+        if !health.is_empty() { out.push(Entry::Head("LIBRARY HEALTH")); out.extend(health.into_iter().cloned().map(Entry::Pl)); }
+        out.push(Entry::Head("PLAYLISTS"));
+        out.push(Entry::New);
+        out.extend(shown.iter().filter(|r| matches!(r.kind, Kind::User | Kind::Search(_))).cloned().map(Entry::Pl));
+        out
+    }
+    /// Rows [a, b) of a list.
+    fn pl_range(&self, r: &PlRow, a: u64, b: u64) -> Vec<u64> {
+        match &r.kind {
+            Kind::User => range(&self.lib.db, r.id, a, b),
+            Kind::Unreadable => Vec::new(),
+            k => { let v = self.made(r.id, k); let n = v.len() as u64; v[a.min(n) as usize..b.min(n) as usize].to_vec() }
+        }
     }
     pub(crate) fn pl_len(&self) -> u64 { self.pl_cur().map_or(0, |r| r.n) }
     /// Rows [a, b) of the playlist on show (a Shift+click's range).
-    pub(crate) fn pl_ids(&self, a: u64, b: u64) -> Vec<u64> { self.pl_cur().map_or(Vec::new(), |r| range(&self.lib.db, r.id, a, b)) }
-    fn pl_tracks(&self, pl: u64) -> Vec<u64> { range(&self.lib.db, pl, 0, i64::MAX as u64) }
+    pub(crate) fn pl_ids(&self, a: u64, b: u64) -> Vec<u64> { self.pl_cur().map_or(Vec::new(), |r| self.pl_range(&r, a, b)) }
+    fn pl_tracks(&self, pl: u64) -> Vec<u64> {
+        match self.kind_of(pl) { Kind::User => range(&self.lib.db, pl, 0, i64::MAX as u64), Kind::Unreadable => Vec::new(), k => (*self.made(pl, &k)).clone() }
+    }
     /// A name too long for `w` DIPs keeps its start and its last word or two ("Various Artists - Dragon Ball G… Disc
     /// 1"): playlists made from files are often told apart only by how their names end.
     unsafe fn fit_middle(&self, s: &str, font: usize, w: f32) -> Vec<u16> {
@@ -210,7 +280,20 @@ impl App {
         c.insert(key, v.clone());
         v
     }
-    pub(crate) fn pl_count_label(&self) -> String { let n = self.pl_shown().len(); format!("{} playlist{}", thousands(n), if n == 1 { "" } else { "s" }) }
+    pub(crate) fn pl_count_label(&self) -> String { let n = self.pl_shown().iter().filter(|r| matches!(r.kind, Kind::User | Kind::Search(_))).count(); format!("{} playlist{}", thousands(n), if n == 1 { "" } else { "s" }) }
+    /// A search kept as a list that stays up to date (the search box's "Save as smart playlist").
+    pub(crate) fn pl_save_search(&mut self, q: &str) {
+        let q = q.trim().to_string();
+        if q.is_empty() { return; }
+        self.pl_ready();
+        let _ = self.lib.db.execute("INSERT INTO playlists(name, created, src) VALUES(?1, ?2, ?3)", params![q, now(), format!("search:{q}")]);
+        let id = self.lib.db.last_insert_rowid() as u64;
+        self.pl_changed();
+        self.select_tab(TAB);
+        self.query.clear(); self.caret = 0; self.sb.anchor = None; self.apply_query();
+        self.pl_choose(id);
+        self.pl_reveal(id);
+    }
 
     fn pl_choose(&mut self, id: u64) {
         if self.pl.sel == Some(id) { return; }
@@ -220,15 +303,16 @@ impl App {
     }
     /// The list scrolled so the chosen playlist's row is in view (a few rows below the top when it wasn't).
     fn pl_reveal(&mut self, id: u64) {
-        let Some(k) = self.pl_shown().iter().position(|r| r.id == id) else { return };
+        let Some(k) = self.pl_entries().iter().position(|e| matches!(e, Entry::Pl(r) if r.id == id)) else { return };
         let (y0, step) = (self.fx(10.0), self.fx(ROW_LIST));
-        let row = y0 + (k as Fx + 1) * step;
+        let row = y0 + k as Fx * step;
         let view = self.fx(self.h - BAR - TOP);
         let p = self.pos[Region::List as usize];
         if row < p || row + step > p + view { self.jump(Region::List, (row - 3 * step).max(0)); }
     }
     fn fresh_name(&self) -> String {
         let all = self.pl_all();
+        let all: Vec<&PlRow> = all.iter().filter(|r| matches!(r.kind, Kind::User | Kind::Search(_))).collect();
         let taken = |n: &str| all.iter().any(|r| r.name.eq_ignore_ascii_case(n));
         if !taken("New playlist") { return "New playlist".into(); }
         (2..).map(|k| format!("New playlist {k}")).find(|n| !taken(n)).unwrap_or_default()
@@ -250,7 +334,7 @@ impl App {
     }
     /// Takes the chosen tracks out of the playlist on show (every place they are in it).
     fn pl_remove(&mut self, tracks: &HashSet<u64>) {
-        let Some(cur) = self.pl_cur() else { return };
+        let Some(cur) = self.pl_cur().filter(|c| c.kind == Kind::User) else { return };
         let all = self.pl_tracks(cur.id);
         let Some(a) = all.iter().position(|t| tracks.contains(t)) else { return };
         // from the first one taken out, the rest moves up
@@ -336,7 +420,7 @@ impl App {
         // only a choice made in this table (not one left from another tab)
         if self.tab != TAB || self.focus || self.goto.is_some() || self.ctx.is_some() || self.selected.is_empty() || !matches!(self.anchor, Some((LIST, _))) { return None; }
         match k {
-            VK_DELETE => { let s = self.selected.clone(); self.pl_remove(&s); Some(true) }
+            VK_DELETE => { if !self.pl_cur().is_some_and(|c| c.kind == Kind::User) { return None; } let s = self.selected.clone(); self.pl_remove(&s); Some(true) }
             VK_RETURN => {
                 let cur = self.pl_cur()?;
                 let at = self.pl_tracks(cur.id).iter().position(|t| self.selected.contains(t)).unwrap_or(0);
@@ -386,7 +470,7 @@ impl App {
         }
         if let Some(Click::Track(t, i, LIST)) = c {
             let key = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
-            if !key(VK_CONTROL) && !key(VK_SHIFT) && !self.menu && self.ctx.is_none() {
+            if !key(VK_CONTROL) && !key(VK_SHIFT) && !self.menu && self.ctx.is_none() && self.pl_cur().is_some_and(|c| c.kind == Kind::User) {
                 self.drag = Some(Drag::Rows);
                 self.pl.drag = Some(RowDrag { x0: x, y0: y, track: t, pos: i, moved: false, to: None });
             }
@@ -448,7 +532,7 @@ impl App {
         let at = items.iter().position(|i| i.1 == Act::Queue).map_or(items.len(), |k| k + 1);
         items.insert(at, ("Add to playlist", Act::AddTo));
         let Some(Click::Track(t, i, LIST)) = self.click_at(x, y) else { return tracks };
-        items.push(("Remove from playlist", Act::Unlist));
+        if self.pl_cur().is_some_and(|c| c.kind == Kind::User) { items.push(("Remove from playlist", Act::Unlist)); }
         self.pl.ctx_row = Some((t, i));
         if tracks.len() < 2 { return tracks; }
         let Some(cur) = self.pl_cur() else { return tracks };
@@ -462,7 +546,8 @@ impl App {
         let tracks = self.pl_tracks(id);
         let mut items = Vec::new();
         if !tracks.is_empty() { items.extend([("Play", Act::Play), ("Play next", Act::PlayNext), ("Add to queue", Act::Queue)]); }
-        items.extend([("Rename", Act::Rename), ("Delete", Act::Delete)]);
+        if matches!(self.kind_of(id), Kind::User | Kind::Search(_)) { items.extend([("Rename", Act::Rename), ("Delete", Act::Delete)]); }
+        if items.is_empty() { return false; }
         self.pl.sub = false; self.pl.ctx_row = None; self.pl.ctx_pl = Some(id);
         self.ctx = Some(CtxMenu { x, y, items, tracks, album: 0, whole: true });
         true
@@ -493,7 +578,7 @@ impl App {
         let m = self.ctx.as_ref()?;
         let ai = m.items.iter().position(|i| i.1 == Act::AddTo)?;
         let ry = rows.iter().find(|r| r.0 == ai)?.1;
-        let n = self.pl_all().len();
+        let n = self.pl_targets().len();
         let fit = (((self.h - TOP - 12.0 - 12.0 - ITEM_H - 7.0) / ITEM_H).floor().max(0.0)) as usize;
         let n = n.min(fit);
         let mut v = vec![(0usize, 6.0f32)];
@@ -504,9 +589,11 @@ impl App {
         let y = (my + ry - 6.0).min(self.h - 6.0 - hh).max(TOP);
         Some((x, y, v, hh))
     }
+    /// The playlists tracks can be added to (the user's own and imports).
+    fn pl_targets(&self) -> Vec<PlRow> { self.pl_all().iter().filter(|r| r.kind == Kind::User).cloned().collect() }
     /// The submenu's width: wide enough for its longest name, within reason.
     fn sub_w(&self) -> f32 {
-        let widest = self.pl_all().iter().map(|r| unsafe { self.text_w(&w16(&r.name), F_BODY) }).fold(0.0f32, f32::max);
+        let widest = self.pl_targets().iter().map(|r| unsafe { self.text_w(&w16(&r.name), F_BODY) }).fold(0.0f32, f32::max);
         (widest + 38.0).clamp(SUB_W, SUB_MAX)
     }
     pub(crate) fn pl_sub_at(&self, mx: f32, my: f32, rows: &[(usize, f32)], x: f32, y: f32) -> Option<usize> {
@@ -532,7 +619,7 @@ impl App {
             self.rrect(x - e * 0.5, y - e * 0.3 + 6.0, x + sw + e * 0.5, y + hh + e + 4.0, 7.0 + e, 0x000000, 26);
         }
         self.rrect(x, y, x + sw, y + hh, 7.0, 0x1d1d1d, 255);
-        let all = self.pl_all();
+        let all = self.pl_targets();
         for (j, r) in v {
             let iy = y + r;
             self.hit((x + 6.0, iy, sw - 12.0, ITEM_H), Click::CtxItem(SUB + j));
@@ -564,17 +651,43 @@ impl App {
             if self.pl.edit.is_none() { let n = self.fresh_name(); self.start_edit(Target::Menu, &n); }
             return;
         }
-        let Some(id) = self.pl_all().get(j - 1).map(|r| r.id) else { return };
+        let Some(id) = self.pl_targets().get(j - 1).map(|r| r.id) else { return };
         if let Some(m) = self.ctx.take() { self.pl_append(id, &m.tracks); }
         self.pl.sub = false;
     }
 
     // ---------- the page
 
+    /// The files the last scan couldn't read: their names, folders and why, so they can be found and fixed.
+    unsafe fn pl_unreadable(&mut self, texts: &mut Vec<Text>, x0: f32, cw: f32, bottom: f32, ix: f32, iw: f32) {
+        let probs = self.lib.problems();
+        let n = probs.len() as u64;
+        let rows_top = PL_HEAD;
+        let step = self.fx(ROW_TRK);
+        self.scroller(Region::Main, x0, rows_top, cw - x0, bottom - rows_top, n as Fx * step + self.fx(16.0));
+        let v = self.view(Region::Main, rows_top, bottom);
+        let (tx0, tx1) = (x0 + TABLE_L, cw - TABLE_R);
+        let cols = Self::columns(tx0, tx1, &[(1.6, true, false), (2.2, true, false), (120.0, false, false)]);
+        let (first, last) = self.rows_visible(&v, 0, step, n);
+        for i in first..last {
+            let (p, why) = &probs[i as usize];
+            let y = v.y(i as Fx * step);
+            let path = Path::new(p);
+            let cells = vec![(w16(&path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()), T1), (w16(&path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()), T2), (w16(why), T2)];
+            self.table_row(&cols, tx0, tx1, y, rows_top, bottom, false, false, cells, texts);
+        }
+        self.text_clip = Some((rows_top, bottom));
+        self.flush(texts);
+        self.text_clip = Some((TOP, bottom));
+        texts.push(Text { s: w16("Unreadable files"), font: F_ARTIST, r: (ix, HEAD_Y, ix + iw, HEAD_Y + 34.0), color: T1, right: false, spacing: false });
+        texts.push(Text { s: w16(&format!("Library health · {} file{} the last scan couldn't read · fix or remove them, then rescan", thousands(n), if n == 1 { "" } else { "s" })), font: F_BODY, r: (ix, HEAD_Y + 36.0, ix + iw, HEAD_Y + 56.0), color: T2, right: false, spacing: false });
+        self.table_header(&cols, &["File", "Folder", "Problem"], tx0, tx1, HEAD_Y + 70.0, texts);
+    }
+
     pub(crate) unsafe fn page_playlists(&mut self, texts: &mut Vec<Text>) {
         self.pl_ready();
         let (cw, bottom) = (self.content_w(), self.h - BAR);
-        let shown = self.pl_shown();
+        let entries = self.pl_entries();
         let cur = self.pl_cur();
         if self.pl.edit.as_ref().is_some_and(|e| e.target == Target::Rename(u64::MAX)) {
             // the bench's look at renaming (RT_PLRENAME): the playlist on show, its name chosen whole
@@ -585,7 +698,7 @@ impl App {
         let (y0, step) = (self.fx(10.0), self.fx(ROW_LIST));
         // arriving on the tab (the list's place is shared with the Artists tab's): the chosen playlist in view
         if std::mem::take(&mut self.list_reveal) { if let Some(c) = &cur { self.pl_reveal(c.id); } }
-        let n = shown.len() as u64 + 1;
+        let n = entries.len() as u64;
         self.scroller(Region::List, 0.0, TOP, LIST_W, bottom - TOP, y0 + n as Fx * step + self.fx(40.0));
         let v = self.view(Region::List, TOP, bottom);
         let (first, last) = self.rows_visible(&v, y0, step, n);
@@ -593,15 +706,22 @@ impl App {
         for k in first..last {
             let y = v.y(y0 + k as Fx * step);
             if y + ROW_LIST <= TOP || y >= bottom { continue; }
-            if k == 0 {
-                self.hit((4.0, y.max(TOP), LIST_W - 4.0, ROW_LIST), Click::Pl(PlClick::New));
-                if v.inside(y, y + ROW_LIST) {
-                    self.page_icon(&ic.plus, 17.0, y + 9.0, 16.0, T2);
-                    texts.push(Text { s: w16("New playlist"), font: F_BODY, r: (46.0, y, LIST_W - 18.0, y + ROW_LIST), color: T2, right: false, spacing: false });
+            let r = match &entries[k as usize] {
+                Entry::Head(t) => {
+                    // a section's name, small and quiet, sitting low in its row
+                    if v.inside(y, y + ROW_LIST) { texts.push(Text { s: w16(t), font: F_CAPS, r: (18.0, y + 10.0, LIST_W - 18.0, y + ROW_LIST), color: T3, right: false, spacing: true }); }
+                    continue;
                 }
-                continue;
-            }
-            let r = &shown[(k - 1) as usize];
+                Entry::New => {
+                    self.hit((4.0, y.max(TOP), LIST_W - 4.0, ROW_LIST), Click::Pl(PlClick::New));
+                    if v.inside(y, y + ROW_LIST) {
+                        self.page_icon(&ic.plus, 17.0, y + 9.0, 16.0, T2);
+                        texts.push(Text { s: w16("New playlist"), font: F_BODY, r: (46.0, y, LIST_W - 18.0, y + ROW_LIST), color: T2, right: false, spacing: false });
+                    }
+                    continue;
+                }
+                Entry::Pl(r) => r,
+            };
             let on = cur.as_ref().map(|c| c.id) == Some(r.id);
             if on {
                 // the chosen row is the page's own surface, running into the page (rounded on the left only)
@@ -610,7 +730,12 @@ impl App {
             }
             self.hit((4.0, y.max(TOP), LIST_W - 4.0, ROW_LIST), Click::Pl(PlClick::Row(r.id)));
             if !v.inside(y, y + ROW_LIST) { continue; }
-            self.page_icon(&ic.list, 17.0, y + 9.0, 16.0, if on { T2 } else { T3 });
+            let icon = match &r.kind {
+                Kind::Smart(Smart::RecentlyAdded) => &ic.added, Kind::Smart(Smart::MostPlayed) => &ic.most, Kind::Smart(Smart::RecentlyPlayed) => &ic.recent,
+                Kind::Smart(Smart::NeverPlayed) => &ic.never, Kind::Smart(Smart::Loved) => &ic.heart, Kind::Smart(Smart::TopRated) => &ic.star,
+                Kind::Smart(_) | Kind::Unreadable => &ic.warn, Kind::Search(_) => &ic.search, Kind::User => &ic.list,
+            };
+            self.page_icon(icon, 17.0, y + 9.0, 16.0, if on { T2 } else { T3 });
             let count = w16(&thousands(r.n));
             let cw_ = self.text_w(&count, F_SMALL);
             texts.push(Text { s: count, font: F_SMALL, r: (LIST_W - 18.0 - cw_ - 4.0, y, LIST_W - 18.0, y + ROW_LIST), color: if on { T2 } else { T3 }, right: true, spacing: false });
@@ -631,6 +756,7 @@ impl App {
             texts.push(Text { s: b, font: F_BODY, r: ((cx - bw / 2.0 - 1.0).max(ix), cy + 28.0, (cx + bw / 2.0 + 1.0).min(ix + iw), cy + 48.0), color: T2, right: false, spacing: false });
             return;
         };
+        if cur.kind == Kind::Unreadable { self.pl_unreadable(texts, x0, cw, bottom, ix, iw); return; }
         // the table: the Tracks tab's, under the playlist's name
         let rows_top = PL_HEAD;
         let n = cur.n;
@@ -643,7 +769,7 @@ impl App {
         let cols = Self::columns(tx0, tx1, &[(2.0, true, false), (1.2, true, false), (1.5, true, false), (48.0, false, true), (64.0, false, false)]);
         let (first, last) = self.rows_visible(&v, 0, step, n);
         let playing = self.cur();
-        for (k, t) in range(&self.lib.db, cur.id, first, last).into_iter().enumerate() {
+        for (k, t) in self.pl_range(&cur, first, last).into_iter().enumerate() {
             let i = first + k as u64;
             let y = v.y(i as Fx * step);
             self.hit((tx0 - 30.0, y.max(rows_top), tx1 - tx0 + 42.0, ROW_TRK), Click::Track(t, i, LIST));
@@ -659,7 +785,15 @@ impl App {
             if y >= rows_top - 1.0 && y <= bottom + 1.0 { self.rect(tx0 - 30.0, (y - 1.0).max(rows_top), tx1 + 12.0, (y + 1.0).min(bottom), T2); }
         }
         if n == 0 {
-            texts.push(Text { s: w16("This playlist is empty. Right-click any track and choose Add to playlist."), font: F_BODY, r: (tx0, rows_top + 6.0, tx1, rows_top + 28.0), color: T2, right: false, spacing: false });
+            let why = match &cur.kind {
+                Kind::Smart(Smart::MostPlayed | Smart::RecentlyPlayed) => "Nothing played yet: songs show up here once you've heard them.",
+                Kind::Smart(Smart::Loved) => "No loved songs yet: click the heart in the play bar.",
+                Kind::Smart(Smart::TopRated) => "No songs rated 4 stars or more yet.",
+                Kind::Smart(_) => "Nothing here.",
+                Kind::Search(_) => "Nothing in the library matches this search right now.",
+                _ => "This playlist is empty. Right-click any track and choose Add to playlist.",
+            };
+            texts.push(Text { s: w16(why), font: F_BODY, r: (tx0, rows_top + 6.0, tx1, rows_top + 28.0), color: T2, right: false, spacing: false });
         }
         // the rows slide under the header; it is drawn over them
         self.text_clip = Some((rows_top, bottom));
@@ -685,6 +819,12 @@ impl App {
             self.hit((nx + 9.0, HEAD_Y + 5.0, 24.0, 24.0), Click::Pl(PlClick::Play));
         }
         let mut line = vec![if n == 0 { "No tracks".to_string() } else { format!("{} track{} · {}", thousands(n), if n == 1 { "" } else { "s" }, fmt_long(self.pl_secs(cur.id) as f32)) }];
+        match &cur.kind {
+            Kind::Smart(s) if s.health() => line.insert(0, "Library health".into()),
+            Kind::Smart(_) => line.insert(0, "Smart list".into()),
+            Kind::Search(q) => line.insert(0, format!("Saved search \u{201c}{q}\u{201d}")),
+            _ => {}
+        }
         if let Some(f) = Path::new(&cur.src).file_name() { line.push(format!("from {}", f.to_string_lossy())); }
         texts.push(Text { s: w16(&line.join(" · ")), font: F_BODY, r: (ix, HEAD_Y + 36.0, ix + iw, HEAD_Y + 56.0), color: T2, right: false, spacing: false });
         if n > 0 { self.table_header(&cols, &["Title", "Artist", "Album", "Time", "Format"], tx0, tx1, HEAD_Y + 70.0, texts); }
@@ -796,6 +936,7 @@ pub(crate) fn carry(db: &Connection, old: Option<&Connection>, folders: &[PathBu
     for o in olds {
         let mapped = |o: &Old| o.paths.iter().filter_map(|k| exact.get(k).copied()).collect::<Vec<u64>>();
         if o.src.is_empty() { let t = mapped(&o); out.push((o.id, o.name, o.created, String::new(), false, false, t)); continue; }
+        if o.src.starts_with("search:") { if !o.hidden { out.push((o.id, o.name, o.created, o.src, false, false, Vec::new())); } continue; }
         let k = key(Path::new(&o.src));
         match found.get(&k) {
             Some(p) => {

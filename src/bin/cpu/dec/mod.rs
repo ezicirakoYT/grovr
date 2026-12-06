@@ -53,6 +53,8 @@ pub struct Info {
     pub album: String,
     pub album_artist: String,
     pub year: String,
+    /// As tagged (several may be in one, "Rock;Metalcore": the scanner splits them).
+    pub genre: String,
     pub track: u32,
     pub disc: u32,
     /// The length in seconds (exact: frames / rate).

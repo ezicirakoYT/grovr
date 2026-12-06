@@ -63,6 +63,80 @@ impl App {
         if music.is_some() { self.button(texts, x2 + 12.0, y + 176.0, l2, Some(Click::UseMusic)); }
         texts.push(line(self, "You can also drop a folder onto this window.", F_SMALL, y + 222.0, 20.0, T3));
     }
+    /// Genres: the list on the left (the Artists tab's surface), the chosen genre's albums beside it under its name.
+    pub(crate) unsafe fn page_genres(&mut self, texts: &mut Vec<Text>) {
+        let (cw, bottom, s) = (self.content_w(), self.h - BAR, self.s);
+        let n = self.lib.count(List::Genres);
+        if n == 0 {
+            let why = if self.lib.v10 { "No genres: none of your files has a genre tag yet." } else { "Genres appear after the next library scan." };
+            let t = w16(why);
+            let tw = self.text_w(&t, F_BODY);
+            texts.push(Text { s: t, font: F_BODY, r: (PAD, TOP + GRID_TOP + 40.0, cw - PAD, TOP + GRID_TOP + 62.0), color: T2, right: false, spacing: false }.centered(tw));
+            return;
+        }
+        let sel = self.gen_sel.filter(|&g| g < n).unwrap_or(0);
+        self.rect(0.0, TOP, LIST_W, bottom, 0x111111);
+        let (y0, step) = (self.fx(10.0), self.fx(ROW_LIST));
+        if std::mem::take(&mut self.list_reveal) {
+            let row = y0 + sel as Fx * step;
+            let view = self.fx(bottom - TOP);
+            let p = self.pos[Region::List as usize];
+            if row < p || row + step > p + view { self.jump(Region::List, (row - 3 * step).max(0)); }
+        }
+        self.scroller(Region::List, 0.0, TOP, LIST_W, bottom - TOP, y0 + n as Fx * step + self.fx(40.0));
+        let v = self.view(Region::List, TOP, bottom);
+        let (first, last) = self.rows_visible(&v, y0, step, n);
+        let rows = self.lib.ids(List::Genres, first, last);
+        // the chosen genre's page, laid out first: everything this frame shows is decoded together
+        let (x0, dw) = (LIST_W, cw - LIST_W);
+        let (ix, iw) = (x0 + PAD, dw - 2.0 * PAD);
+        let body_y = self.fx(HEAD_G);
+        let g = self.grid(List::GenreAlbums(sel), ix, body_y, iw.max(150.0), 150.0, 20.0, 22.0, self.art_alb);
+        if self.tab == GENRES { self.hold_tile(&g, List::GenreAlbums(sel), Region::Detail, TOP); }
+        self.show_open_panel(&g, Region::Detail, TOP, bottom, 12.0);
+        self.scroller(Region::Detail, x0, TOP, dw, bottom - TOP, g.bottom + self.fx(40.0));
+        let pv = self.view(Region::Detail, TOP, bottom);
+        {
+            let cpx = (22.0 * s).round() as u32;
+            let keys: Vec<(u64, u32)> = rows.iter().filter_map(|&gid| self.lib.genre(gid).cover.map(|c| (c, cpx))).collect();
+            let shown = self.grid_shown(&g, pv);
+            let mut wants = self.want_tiles(&shown, (g.tw * s).round() as u32);
+            wants.extend(self.want_thumbs(&keys));
+            self.fetch(wants);
+        }
+        for (k, gid) in rows.into_iter().enumerate() {
+            let y = v.y(y0 + (first + k as u64) as Fx * step);
+            if y + ROW_LIST <= TOP || y >= bottom { continue; }
+            let on = gid == sel;
+            if on {
+                self.rect(9.0, y.max(TOP), LIST_W, (y + ROW_LIST).min(bottom), PAGE);
+                if v.inside(y, y + ROW_LIST) { self.rrect(4.0, y, 16.0, y + ROW_LIST, 5.0, PAGE, 255); }
+            }
+            self.hit((4.0, y.max(TOP), LIST_W - 4.0, ROW_LIST), Click::GenreRow(gid));
+            if !v.inside(y, y + ROW_LIST) { continue; }
+            let gr = self.lib.genre(gid);
+            match gr.cover { Some(c) => self.small_cover(c, 14.0, y + 6.0, 22.0), None => { self.rrect(14.0, y + 6.0, 36.0, y + 28.0, 4.0, 0x262626, 255); } }
+            let count = w16(&thousands(gr.n_albums));
+            let cw_ = self.text_w(&count, F_SMALL);
+            texts.push(Text { s: count, font: F_SMALL, r: (LIST_W - 18.0 - cw_ - 4.0, y, LIST_W - 18.0, y + ROW_LIST), color: if on { T2 } else { T3 }, right: true, spacing: false });
+            texts.push(Text { s: w16(&gr.name), font: F_BODY, r: (46.0, y, LIST_W - 18.0 - cw_ - 10.0, y + ROW_LIST), color: T1, right: false, spacing: false });
+        }
+        self.flush(texts);
+        // the genre's name with play beside it, then what it holds; its albums below
+        let gr = self.lib.genre(sel);
+        let hy = pv.y(0) + 18.0;
+        if pv.inside(hy, hy + 34.0) {
+            let name = w16(&gr.name);
+            let nw = self.text_w(&name, F_ARTIST).min(iw - 40.0);
+            texts.push(Text { s: name, font: F_ARTIST, r: (ix, hy, ix + nw + 2.0, hy + 34.0), color: T1, right: false, spacing: false });
+            self.page_icon(&self.ic.play_fill, ix + nw + 12.0, hy + 8.0, 18.0, ICON_STRONG);
+            self.hit((ix + nw + 9.0, hy + 5.0, 24.0, 24.0), Click::GenrePlay(sel));
+        }
+        if pv.inside(hy + 36.0, hy + 56.0) {
+            texts.push(Text { s: w16(&format!("{} album{} \u{00b7} {} track{}", thousands(gr.n_albums), if gr.n_albums == 1 { "" } else { "s" }, thousands(gr.n_tracks), if gr.n_tracks == 1 { "" } else { "s" })), font: F_BODY, r: (ix, hy + 36.0, ix + iw, hy + 56.0), color: T2, right: false, spacing: false });
+        }
+        self.draw_grid(&g, pv, Sub::ArtistYear, texts);
+    }
     pub(crate) fn view(&self, region: Region, top: f32, bottom: f32) -> View { View { top, bottom, pos: self.pos[region as usize], s: self.s } }
     /// First and last (exclusive) row of a uniform list in view: rows `step` apart starting at content position y0.
     pub(crate) fn rows_visible(&self, v: &View, y0: Fx, step: Fx, n: u64) -> (u64, u64) {

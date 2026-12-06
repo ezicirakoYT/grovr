@@ -31,6 +31,9 @@ mod playlists;
 mod dec;
 mod drag;
 mod searchbox;
+mod watch;
+mod tagw;
+mod tagedit;
 use library::Library;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -52,6 +55,12 @@ const TY: f32 = TOP / 2.0; // its centre line
 const GRID_TOP: f32 = 24.0; // space between the top bar and the first row of covers
 const BAR: f32 = 72.0; // play bar height
 const PAD: f32 = 32.0;
+/// The pages in the order the top bar shows them: (tab, name). Tab numbers stay as they were (0 Albums, 1 Artists,
+/// 2 Folders, 3 Tracks, 4 Playlists); Genres came later as 5.
+const GENRES: usize = 5;
+/// Where the genre page's albums start (under its name and line).
+const HEAD_G: f32 = 18.0 + 34.0 + 2.0 + 20.0 + 26.0;
+const TABS: [(usize, &str); 6] = [(0, "Albums"), (1, "Artists"), (GENRES, "Genres"), (3, "Tracks"), (2, "Folders"), (playlists::TAB, "Playlists")];
 const TILE_MIN: f32 = 168.0;
 const GAP_X: f32 = 22.0;
 const GAP_Y: f32 = 26.0;
@@ -678,7 +687,8 @@ enum Pane { Lyrics, Queue, Eq, Keys, About }
 enum Click {
     Block, // a surface that only swallows the click (the bars, the side pane, the menu)
     AppMenu, MenuItem(usize), Tab(usize), Sort, Search,
-    SearchClear, Sug(u8), RecentDel(u8), SugPanel, UseMusic, // the search box's ×, a suggestion, a recent search's ×, the suggestions' surface
+    SearchClear, Sug(u8), RecentDel(u8), SugPanel, UseMusic, GenreRow(u64), GenrePlay(u64), AutoDj,
+    TagField(u8), TagCover(u8), TagSave, TagCancel, // the tag editor's field, cover buttons (0 change, 1 remove), Save, Cancel // the search box's ×, a suggestion, a recent search's ×, the suggestions' surface
     // Tile: an album and its rank in the grid's list
     Tile(u64, u64), PanelClose, PanelPlay(u64), Track(u64, u64, u8), ArtistRow(u64), ArtistPlay(u64),
     SideClose, Toggle(u8), Pick(u8), EqOn, CtxItem(usize), AddFolder, RemoveFolder(u8), Rescan, ChooseBg, EqReset, EqBand(u8), QueueRow(u64), Goto, Folder(u64), Lyric(u32),
@@ -694,7 +704,11 @@ enum Drag { Seek, Vol, Eq(u8), Thumb(Region, f32), Rows, Text }
 /// whole album (a cover) rather than chosen rows.
 struct CtxMenu { x: f32, y: f32, items: Vec<(&'static str, Act)>, tracks: Vec<u64>, album: u64, whole: bool }
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Act { Play, PlayNext, Queue, Album, Artist, Folder, AddTo, Unlist, Rename, Delete }
+enum Act { Play, PlayNext, Queue, Album, Artist, Folder, AddTo, Unlist, Rename, Delete, Dj(u8), Tags }
+
+/// Where Auto DJ picks from. A genre is kept by name (ids change with a rescan).
+#[derive(Clone, PartialEq, Debug)]
+enum Dj { Similar, Library, Genre(String), Search(String) }
 
 /// bg: 0 the faceted texture, 1 plain, 2 a picture (bg_path); folders: the music folders the library is scanned from
 struct Prefs { gapless: bool, replay: usize, device: Option<String>, exclusive: bool, bg: u8, bg_path: String, folders: Vec<String> }
@@ -791,7 +805,8 @@ struct App {
     show_panel: bool,      // scroll just enough that a panel opened by a click is in view
     tile_hold: Option<(u64, f32)>, // a clicked cover and the screen row (DIPs) it must stay on as the layout changes
     art_sel: Option<u64>,  // the selected artist
-    art_alb: Option<u64>,  // the open album on the artist page
+    art_alb: Option<u64>,  // the open album on the artist page (and on the genre page)
+    gen_sel: Option<u64>,  // the chosen genre
     folder: u64,           // the folder the Folders tab shows (0: the library's root)
     list_reveal: bool,
     pos: [Fx; 4], target: [Fx; 4], // per Region: where each area is, and where it's gliding to
@@ -816,6 +831,7 @@ struct App {
     tick_ms: u32,
     lyr: LyrAnim, // the lyrics pane's glide and fade
     artist_style: u8, // the artist page's look: 0 groove halo, 1 vinyl, 2 arc meter
+    tab_style: u8, // the tabs' look (bars.rs tab_label)
     top_style: u8, // the top bar's left end: 0 the bare mark, 1 mark + "Grovr", 2 the mark in a dark rail
     brand_w: f32,  // the width of "Grovr" (style 1)
     bar_style: u8, // the play bar's layout: 0 centred, 1 MusicBee, 2 seek along the top edge
@@ -824,6 +840,9 @@ struct App {
     drag_log: (u32, u32, f32, Option<Instant>), // the wheel moved this area but the burst isn't over: not drawn yet
     /// The settings page (over the library); the chosen rows, the row a Shift+click extends from (list, index); the
     /// right-click menu
+    tags: Option<tagedit::TagEdit>, pick_cover: bool, // the tag editor, and its cover picker to open after the click
+    quiet_until: Option<Instant>, // the folder watcher's news is let pass until then (Grovr's own tag writes)
+    listen: Option<(u64, f32)>, // the track being heard and the furthest point reached in it (plays and skips)
     pick_folder: bool, // a folder picker to open once the click is handled (the welcome screen's button)
     setwin: Option<setwin::SetWin>, scan_prog: Option<std::sync::Arc<scan::Progress>>, scan_msg: String,
     bg_img: Option<(String, u32, u32, Vec<u32>)>, // the background picture at the frame's size, dimmed: (file, w, h, pixels)
@@ -831,6 +850,9 @@ struct App {
     sel_albums: HashMap<u64, u64>, album_anchor: Option<u64>, album_list: Option<library::List>, dbl_tile: bool, // chosen albums (album → rank), the Shift anchor, the grid's list
     au: audio::Engine, gen: u32, au_started: bool, next_q: Option<u64>, errs: u32, synced: Option<(f32, bool, [i8; 10], usize, bool, Option<String>, bool)>,
     shuffle: bool, repeat: u8, vol: f32, muted: bool,
+    unshuffled: Option<Vec<u64>>, // the queue's order before shuffle was turned on (turning it off puts it back)
+    dj_choices: (Option<String>, Option<String>), // the genre and search Auto DJ's menu offered
+    autodj: bool, dj: Dj,         // Auto DJ keeps the queue topped up from its source
     eq: [i8; 10], eq_on: bool, prefs: Prefs, rng: u64,
     lyrics: Option<(u64, Vec<(f32, String)>)>, // the playing track's synced lyrics
     lyric_line: Option<usize>,
@@ -900,13 +922,13 @@ impl App {
             ic: icons::icons(), hwnd, s, w: pw as f32 / s, h: ph as f32 / s, dw, wic, canvas, scratch, sprites: HashMap::new(), sprite_gen: 0, gamma, fonts, facets: Vec::new(), facets_w: 0.0, icon: Vec::new(), brand_w: 0.0,
             lib, tiles: HashMap::new(), thumbs: HashMap::new(), frame: 0, prefetch: Vec::new(), prefetch_px: 0, playing_px: None, art_job: Default::default(), art_req: (u64::MAX, 0), panel_bg: None, hero: None, bg_grey: None, strip: None, warm: None, text_pool: None, widths: RefCell::default(), pool: None, hue: HashMap::new(), backdrop: None, small: HashMap::new(), icon_sprites: RefCell::default(), shape_sprites: RefCell::default(), strip_pad: 0, text_clip: None, text_clip_x: None, marquee: (u64::MAX, Instant::now()), under: Vec::new(), drawn: None,
             tab: env("RT_TAB").and_then(|v| v.parse().ok()).unwrap_or(0), sort: 0, open: env("RT_OPEN").and_then(|v| v.parse().ok()).or(if bench { Some(alb) } else { None }), reveal: true, show_panel: false, tile_hold: None,
-            art_sel: None, art_alb: env("RT_ARTALB").and_then(|v| v.parse().ok()), folder: env("RT_FOLDER").and_then(|v| v.parse().ok()).unwrap_or(0), list_reveal: true, pos: [0; 4], target: [0; 4], anim_t: Instant::now(), scrollers: Vec::new(), goto: None, goto_row: None,
+            art_sel: None, gen_sel: env("RT_GENRE").and_then(|v| v.parse().ok()), art_alb: env("RT_ARTALB").and_then(|v| v.parse().ok()), folder: env("RT_FOLDER").and_then(|v| v.parse().ok()).unwrap_or(0), list_reveal: true, pos: [0; 4], target: [0; 4], anim_t: Instant::now(), scrollers: Vec::new(), goto: None, goto_row: None,
             query: Vec::new(), sq: library::Query::default(), caret: 0, focus: false, caret_on: true, sb: searchbox::SearchState::new(),
             pane: match env("RT_PANE").as_deref() { Some("lyrics") => Some(Pane::Lyrics), Some("queue") => Some(Pane::Queue), Some("eq") => Some(Pane::Eq), Some("keys") => Some(Pane::Keys), Some("about") => Some(Pane::About), _ => None },
             menu: env("RT_MENU").is_some(),
             queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, pending_open: Vec::new(), scan_again: false, out_drag: None, card_art: None, win_title: u64::MAX,
-            tick_ms: 250, lyr: LyrAnim::default(), artist_style: match env("RT_ARTIST").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, top_style: match env("RT_TOPBAR").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, bar_style: match env("RT_PLAYBAR").as_deref() { Some("a") => 0, Some("c") => 2, _ => 1 }, wheel_dirty: None, drag_log: (0, 0, 0.0, None), pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
-            au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false,
+            tick_ms: 250, lyr: LyrAnim::default(), artist_style: match env("RT_ARTIST").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, top_style: match env("RT_TOPBAR").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, tab_style: match env("RT_TABS").as_deref() { Some("b") => 1, Some("c") => 2, Some("d") => 3, _ => 0 }, bar_style: match env("RT_PLAYBAR").as_deref() { Some("a") => 0, Some("c") => 2, _ => 1 }, wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
+            au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
             eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new() },
             rng: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)) | 1,
             lyrics: None, lyric_line: None,
@@ -931,13 +953,15 @@ impl App {
         if let Some(v) = env("RT_RECENT") { app.sb.recent = v.split(';').map(String::from).collect(); }
         // testing: RT_DRAGIMG=<out> with RT_DRAGTRACKS=<id>,<id>.. writes the drag's picture (w, h, premultiplied BGRA)
         if env("RT_DRAGIMG").is_some() { let t: Vec<u64> = env("RT_DRAGTRACKS").unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect(); if let Some(im) = app.drag_image(&t) { let _ = DeleteObject(im.bmp); } }
+        // testing: RT_TAGEDIT=<id>,<id>.. opens the tag editor on those tracks
+        if let Some(v) = env("RT_TAGEDIT") { app.tag_open(v.split(',').filter_map(|x| x.parse().ok()).collect()); }
         if env("RT_FOCUS").is_some() { app.focus = true; app.sug_refresh(); app.sb.pick = env("RT_PICK").and_then(|v| v.parse().ok()); }
         if app.open.is_some() && app.tab == 0 { app.reveal = true; }
         app.icon = match app.top_style { 0 => icon_paths(30.0, 1.12), 2 => icon_paths(28.0, 1.12), _ => icon_paths(27.0, 1.0) };
         if env("RT_CLICKOPEN").is_some() { app.reveal = false; app.show_panel = true; } // as if the cover was just clicked
         // testing: RT_SELALB=<rank>,<rank>.. chooses those albums of the Albums grid
         if let Some(v) = env("RT_SELALB") { for r in v.split(',').filter_map(|x| x.parse::<u64>().ok()) { if let Some(&al) = app.lib.ids(library::List::Albums, r, r + 1).first() { app.sel_albums.insert(al, r); } } app.album_list = Some(library::List::Albums); }
-        if !bench { app.restore_session(); }
+        if !bench { app.restore_session(); app.watch_folders(); }
         // testing: RT_BG=<picture> (the background picture), RT_SETTINGS (open settings), RT_RESCAN (scan at launch)
         if let Some(p) = env("RT_BG") { app.prefs.bg = 2; app.prefs.bg_path = p; }
         if env("RT_SETTINGS").is_some() { app.open_settings(); }
@@ -1463,6 +1487,7 @@ impl App {
         self.draw_suggest(&mut texts); self.flush(&mut texts);
         if self.menu { self.draw_menu(&mut texts); self.flush(&mut texts); }
         if self.ctx.is_some() { self.draw_ctx(&mut texts); self.flush(&mut texts); }
+        if self.tags.is_some() { self.draw_tags(&mut texts); self.flush(&mut texts); }
         self.forget(false);
         prof.push(("rest", tk.elapsed().as_secs_f32() * 1000.0));
         self.prof = prof;
@@ -1480,7 +1505,7 @@ impl App {
         self.paging = true;
         let mut texts: Vec<Text> = Vec::new();
         self.text_clip = Some((TOP, self.h - BAR));
-        match self.tab { 0 => self.page_albums(&mut texts), 1 => self.page_artists(&mut texts), 2 => self.page_folders(&mut texts), 3 => self.page_tracks(&mut texts), _ => self.page_playlists(&mut texts) }
+        match self.tab { 0 => self.page_albums(&mut texts), 1 => self.page_artists(&mut texts), 2 => self.page_folders(&mut texts), 3 => self.page_tracks(&mut texts), GENRES => self.page_genres(&mut texts), _ => self.page_playlists(&mut texts) }
         self.text_clip = Some((TOP, self.h - BAR));
         self.flush(&mut texts);
         self.text_clip = None;
@@ -1494,7 +1519,7 @@ impl App {
     /// untouched either way. Returns the pixels to repaint.
     unsafe fn render_scroll(&mut self) -> RECT {
         if IsIconic(self.hwnd).as_bool() { return RECT::default(); }
-        if self.sug_visible() { let _ = self.render(); return RECT { left: 0, top: 0, right: self.canvas.w as i32, bottom: self.canvas.h as i32 }; }
+        if self.sug_visible() || self.tags.is_some() { let _ = self.render(); return RECT { left: 0, top: 0, right: self.canvas.w as i32, bottom: self.canvas.h as i32 }; }
         let t0 = Instant::now();
         self.frame = self.frame.wrapping_add(1);
         self.sprite_gen = self.sprite_gen.wrapping_add(1);
@@ -1719,8 +1744,94 @@ impl App {
 
     fn play_list(&mut self, ids: Vec<u64>, i: usize) {
         if ids.is_empty() { return; }
-        self.qi = i.min(ids.len() - 1) as u64; self.queue = Queue::List(ids); self.jump(Region::Side, 0);
+        let i = i.min(ids.len() - 1);
+        self.unshuffled = None;
+        if self.shuffle && ids.len() > 1 {
+            // shuffle on: the chosen track first, the rest spread out after it
+            let mut rest = ids.clone();
+            let first = rest.remove(i);
+            let mut v = vec![first];
+            v.extend(self.spread(rest, Some(first)));
+            self.unshuffled = Some(ids);
+            self.qi = 0; self.queue = Queue::List(v);
+        } else { self.qi = i as u64; self.queue = Queue::List(ids); }
+        self.jump(Region::Side, 0);
         self.playing = true; self.start(0.0);
+        self.dj_fill();
+    }
+    /// Tracks in a random order that keeps an artist's songs apart (the same artist twice in a row only when nothing
+    /// else is left): at each step a random artist, weighted by how many songs they have left, other than the last one.
+    fn spread(&mut self, ids: Vec<u64>, before: Option<u64>) -> Vec<u64> {
+        let mut by: Vec<(String, Vec<u64>)> = Vec::new();
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for t in ids {
+            let a = library::norm(&self.lib.track(t).artist);
+            let k = *at.entry(a.clone()).or_insert_with(|| { by.push((a, Vec::new())); by.len() - 1 });
+            by[k].1.push(t);
+        }
+        let mut rnd = |n: usize| { self.rng ^= self.rng << 13; self.rng ^= self.rng >> 7; self.rng ^= self.rng << 17; (self.rng % n.max(1) as u64) as usize };
+        for g in by.iter_mut() { for i in (1..g.1.len()).rev() { let j = rnd(i + 1); g.1.swap(i, j); } }
+        let mut out = Vec::new();
+        // the track before them (the one playing) counts as the last artist
+        let mut last: Option<usize> = before.and_then(|t| at.get(&library::norm(&self.lib.track(t).artist)).copied());
+        loop {
+            let total: usize = by.iter().enumerate().filter(|(k, _)| Some(*k) != last).map(|(_, g)| g.1.len()).sum();
+            // an artist with more songs left than all the others together would end up back to back: theirs next
+            let (big, big_n) = by.iter().enumerate().map(|(k, g)| (k, g.1.len())).max_by_key(|x| x.1).unwrap_or((0, 0));
+            let left: usize = by.iter().map(|g| g.1.len()).sum();
+            let k = if Some(big) != last && big_n > 0 && big_n * 2 >= left { big } else if total == 0 { match last { Some(k) if !by[k].1.is_empty() => k, _ => break } } else {
+                let mut r = rnd(total);
+                by.iter().enumerate().filter(|(k, _)| Some(*k) != last).find(|(_, g)| { if r < g.1.len() { true } else { r -= g.1.len(); false } }).map(|(k, _)| k).unwrap_or(0)
+            };
+            let Some(t) = by[k].1.pop() else { break };
+            out.push(t);
+            last = Some(k);
+        }
+        out
+    }
+    /// Auto DJ: two or three songs always queued ahead, picked from its source (similar to what's playing by
+    /// default), none heard in the last two days or already in the queue, the same artist not twice running,
+    /// loved and well-rated songs more often, often-skipped ones less.
+    fn dj_fill(&mut self) {
+        if !self.autodj { return; }
+        let Queue::List(v) = &self.queue else { return }; // the shuffled library goes on for ever already
+        let ahead = v.len().saturating_sub(self.qi as usize + 1);
+        if ahead >= 2 { return; }
+        let mut v = v.clone();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        for _ in ahead..3 {
+            let seed = v.last().copied().unwrap_or(self.cur());
+            let from = match &self.dj { Dj::Similar => library::DjFrom::Similar(seed), Dj::Library => library::DjFrom::Library, Dj::Genre(g) => library::DjFrom::Genre(g), Dj::Search(q) => library::DjFrom::Search(q) };
+            let mut c = self.lib.dj_candidates(from, 300);
+            if c.len() < 5 { c.extend(self.lib.dj_candidates(library::DjFrom::Library, 300)); }
+            let recent: HashSet<u64> = v.iter().rev().take(500).copied().collect();
+            let last_artists: Vec<String> = v.iter().rev().take(2).map(|&t| library::norm(&self.lib.track(t).artist)).collect();
+            let pick = |strict: bool| -> Vec<(u64, f64)> {
+                c.iter().filter(|x| !recent.contains(&x.id) && (!strict || (now - x.last > 2 * 86400 && !last_artists.contains(&x.artist)))).map(|x| (x.id, x.weight)).collect()
+            };
+            let pool = { let p = pick(true); if p.is_empty() { pick(false) } else { p } };
+            if pool.is_empty() { break; }
+            let total: f64 = pool.iter().map(|p| p.1).sum();
+            self.rng ^= self.rng << 13; self.rng ^= self.rng >> 7; self.rng ^= self.rng << 17;
+            let mut r = (self.rng % 1_000_000) as f64 / 1_000_000.0 * total;
+            let t = pool.iter().find(|p| { if r < p.1 { true } else { r -= p.1; false } }).map(|p| p.0).unwrap_or(pool[0].0);
+            v.push(t);
+        }
+        self.queue = Queue::List(v);
+        if self.gen != 0 { self.send_next(); }
+    }
+    /// Auto DJ's menu (a right-click on its button): where it picks from.
+    fn dj_menu(&mut self, x: f32, y: f32) -> bool {
+        let g = self.lib.genre_of_track(self.cur());
+        let q = String::from_utf16_lossy(&self.query).trim().to_string();
+        let mut items: Vec<(String, u8)> = vec![("Similar to what's playing".into(), 0), ("Whole library".into(), 1)];
+        if let Some(g) = &g { items.push((format!("Genre: {g}"), 2)); }
+        if !q.is_empty() && !self.sq.is_empty() { items.push((format!("Search: {q}"), 3)); }
+        let cur = match &self.dj { Dj::Similar => 0, Dj::Library => 1, Dj::Genre(_) => 2, Dj::Search(_) => 3 };
+        let items: Vec<(&'static str, Act)> = items.into_iter().map(|(l, k)| (&*Box::leak(format!("{}{l}", if k == cur && self.autodj { "\u{2713}  " } else { "     " }).into_boxed_str()), Act::Dj(k))).collect();
+        self.dj_choices = (g, if q.is_empty() { None } else { Some(q) });
+        self.ctx = Some(CtxMenu { x, y: y - 8.0 - items.len() as f32 * 32.0 - 12.0, items, tracks: Vec::new(), album: 0, whole: true });
+        true
     }
     /// The queue index after `i`: the same one with repeat-one, the first again with repeat-all, else none at the end.
     fn after(&self, i: u64) -> Option<u64> {
@@ -1728,6 +1839,8 @@ impl App {
     }
     /// The engine plays the current track from `at` seconds (held paused, if we are), and learns what comes next.
     fn start(&mut self, at: f32) {
+        // another track: the one being heard is done with (a seek in the same one isn't)
+        if self.listen.map(|l| l.0) != Some(self.cur()) { self.listen_end(); }
         self.gen = self.gen.wrapping_add(1).max(1);
         self.au_started = false;
         self.pos_s = at;
@@ -1768,7 +1881,15 @@ impl App {
         Some(if tr.title.is_empty() { "Grovr".into() } else if tr.artist.is_empty() { tr.title.clone() } else { format!("{} - {}", tr.artist, tr.title) })
     }
     fn prev(&mut self) { if self.now() <= 3.0 && self.qi > 0 { self.qi -= 1; } self.start(0.0); }
-    fn stop(&mut self) { self.playing = false; self.au.set_paused(true); self.pos_s = 0.0; self.gen = 0; }
+    fn stop(&mut self) { self.listen_end(); self.playing = false; self.au.set_paused(true); self.pos_s = 0.0; self.gen = 0; }
+    /// The track being heard is done with: heard past half (or four minutes, as Last.fm counts) is a play, left
+    /// earlier a skip.
+    pub(crate) fn listen_end(&mut self) {
+        let Some((t, reached)) = self.listen.take() else { return };
+        let secs = self.lib.track(t).secs;
+        let whole = secs > 0.0 && reached >= (secs * 0.5).min(240.0);
+        if whole || reached > 1.0 { self.lib.played(t, whole); self.pl_smart_changed(); }
+    }
     /// One playback tick (250 ms): the position as the engine hears it.
     fn tick(&mut self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1776,6 +1897,8 @@ impl App {
         let sh = &self.au.sh;
         if sh.gen.load(Relaxed) == self.gen && sh.track.load(Relaxed) == self.cur() {
             self.pos_s = sh.frames.load(Relaxed) as f32 / sh.rate.load(Relaxed).max(1) as f32;
+            let c = self.cur();
+            match &mut self.listen { Some((t, m)) if *t == c => *m = m.max(self.pos_s), _ => { self.listen_end(); self.listen = Some((c, self.pos_s)); } }
         }
         false
     }
@@ -1788,6 +1911,8 @@ impl App {
                 self.errs = 0;
                 self.save_session();
                 if !self.au_started { self.au_started = true; return false; }
+                // the one before is done with (repeat-one: the same track, heard again)
+                self.listen_end();
                 // the next track took over, gaplessly: the one the engine says (it opens the next track seconds ahead,
                 // so what was handed over may since have changed — repeat, shuffle, a new queue order)
                 let len = self.queue.len();
@@ -1796,6 +1921,7 @@ impl App {
                 if let Some(i) = i { self.qi = i; }
                 self.pos_s = 0.0;
                 self.send_next();
+                self.dj_fill();
                 true
             }
             audio::EV_END => { self.stop(); true }
@@ -1836,6 +1962,7 @@ impl App {
             ("gapless", (p.gapless as u8).to_string()), ("replay", p.replay.to_string()), ("device", p.device.clone().unwrap_or_default()),
             ("exclusive", (p.exclusive as u8).to_string()), ("bg", p.bg.to_string()), ("bg_path", p.bg_path.clone()), ("folders", p.folders.join("\n")),
             ("repeat", self.repeat.to_string()), ("shuffle", (self.shuffle as u8).to_string()), ("tab", self.tab.to_string()),
+            ("autodj", (self.autodj as u8).to_string()), ("dj", match &self.dj { Dj::Similar => "similar".to_string(), Dj::Library => "library".into(), Dj::Genre(g) => format!("genre:{g}"), Dj::Search(q) => format!("search:{q}") }),
             ("queue", q), ("qi", self.qi.to_string()), ("pos", self.pos_s.to_string()),
         ]);
     }
@@ -1860,7 +1987,9 @@ impl App {
         if self.prefs.folders.is_empty() { let r = self.lib.root(); if !r.is_empty() { self.prefs.folders.push(r); } }
         if let Some(v) = num("repeat") { self.repeat = (v as u8).min(2); }
         self.shuffle = flag("shuffle", false);
-        if std::env::var("RT_TAB").is_err() { if let Some(v) = num("tab") { self.tab = (v as usize).min(playlists::TAB); } }
+        self.autodj = flag("autodj", false);
+        self.dj = match get("dj").as_deref() { Some("library") => Dj::Library, Some(x) if x.starts_with("genre:") => Dj::Genre(x[6..].into()), Some(x) if x.starts_with("search:") => Dj::Search(x[7..].into()), _ => Dj::Similar };
+        if std::env::var("RT_TAB").is_err() { if let Some(v) = num("tab") { self.tab = (v as usize).min(GENRES); } }
         let n = self.lib.n_tracks;
         let queue = match get("queue") {
             Some(q) if q.starts_with('L') => Some(Queue::List(q[1..].split(',').filter_map(|x| x.parse().ok()).filter(|&t| t < n).collect())),
@@ -1941,13 +2070,15 @@ impl App {
                 if self.select_tile(i, rank) {
                     // the cover stays exactly where it is on screen, whatever opens or closes above it
                     self.tile_hold = self.hits.iter().chain(self.page_hits.iter()).find(|(_, c)| matches!(c, Click::Tile(a, _) if *a == i)).map(|(r, _)| (i, r.1));
-                    if self.tab == 1 { self.art_alb = Some(i); } else { self.open = Some(i); }
+                    if self.tab == 1 || self.tab == GENRES { self.art_alb = Some(i); } else { self.open = Some(i); }
                 }
             }
-            Click::PanelClose => { if self.tab == 1 { self.art_alb = None } else { self.open = None } }
+            Click::PanelClose => { if self.tab == 1 || self.tab == GENRES { self.art_alb = None } else { self.open = None } }
             Click::PanelPlay(a) => {
                 if self.cur_album() == a { self.toggle_play(); } else { let t = self.lib.album_tracks(a); self.play_list(t, 0); }
             }
+            Click::GenreRow(g) => { if self.gen_sel != Some(g) { self.art_alb = None; self.jump(Region::Detail, 0); } self.gen_sel = Some(g); }
+            Click::GenrePlay(g) => { let t = self.lib.genre_tracks(g); self.play_list(t, 0); }
             Click::ArtistRow(i) => { if self.art_sel != Some(i) { self.art_alb = None; self.jump(Region::Detail, 0); } self.art_sel = Some(i); }
             Click::ArtistPlay(i) => {
                 let n = self.lib.count(library::List::ArtistAlbums(i));
@@ -1967,16 +2098,30 @@ impl App {
             Click::Prev => self.prev(),
             Click::PlayPause => self.toggle_play(),
             Click::Next => self.next(),
-            Click::Heart => { let t = self.cur(); let (l, r) = self.lib.user(t); self.lib.set_user(t, !l, r); }
-            Click::Star(n) => { let t = self.cur(); let (l, r) = self.lib.user(t); self.lib.set_user(t, l, if r == n { 0 } else { n }); }
+            Click::Heart => { let t = self.cur(); let (l, r) = self.lib.user(t); self.lib.set_user(t, !l, r); self.pl_smart_changed(); }
+            Click::Star(n) => { let t = self.cur(); let (l, r) = self.lib.user(t); self.lib.set_user(t, l, if r == n { 0 } else { n }); self.pl_smart_changed(); }
             Click::Mute => self.muted ^= true,
             Click::Shuffle => {
                 self.shuffle ^= true;
-                if self.shuffle {
-                    if let Queue::List(v) = &mut self.queue { let rest = v.split_off(((self.qi + 1) as usize).min(v.len())); let rest = { let mut r = rest; for i in (1..r.len()).rev() { self.rng ^= self.rng << 13; self.rng ^= self.rng >> 17; self.rng ^= self.rng << 5; r.swap(i, self.rng as usize % (i + 1)); } r }; if let Queue::List(v) = &mut self.queue { v.extend(rest); } }
+                if let Queue::List(v) = &self.queue {
+                    let v = v.clone();
+                    if self.shuffle {
+                        // what's after the playing track, spread out; the order before kept to go back to
+                        let at = ((self.qi + 1) as usize).min(v.len());
+                        let mut out = v[..at].to_vec();
+                        out.extend(self.spread(v[at..].to_vec(), at.checked_sub(1).map(|k| v[k])));
+                        self.unshuffled = Some(v);
+                        self.queue = Queue::List(out);
+                    } else if let Some(orig) = self.unshuffled.take() {
+                        // back in the order it had, at the playing track
+                        let cur = self.cur();
+                        if let Some(i) = orig.iter().position(|&t| t == cur) { self.qi = i as u64; self.queue = Queue::List(orig); }
+                    }
                 }
                 if self.gen != 0 { self.send_next(); }
             }
+            Click::AutoDj => { self.autodj ^= true; self.dj_fill(); }
+            Click::TagField(_) | Click::TagCover(_) | Click::TagSave | Click::TagCancel => self.tag_click(c),
             Click::Repeat => { self.repeat = (self.repeat + 1) % 3; if self.gen != 0 { self.send_next(); } }
         }
         true
@@ -2002,7 +2147,7 @@ impl App {
     /// A click on nothing in the page (between covers, below them): the open album panel closes.
     fn close_panel_at(&mut self, x: f32, y: f32) -> bool {
         if self.ctx.is_some() || y <= TOP || y >= self.h - BAR || (self.pane.is_some() && x >= self.w - SIDE_W) { return false; }
-        if self.tab == 1 { self.art_alb.take().is_some() } else if self.tab == 0 { self.open.take().is_some() } else { false }
+        if self.tab == 1 || self.tab == GENRES { self.art_alb.take().is_some() } else if self.tab == 0 { self.open.take().is_some() } else { false }
     }
     /// The chosen albums in the grid's order.
     pub(crate) fn chosen_albums(&self) -> Vec<u64> { let mut v: Vec<(u64, u64)> = self.sel_albums.iter().map(|(&a, &r)| (r, a)).collect(); v.sort_unstable(); v.into_iter().map(|x| x.1).collect() }
@@ -2045,12 +2190,14 @@ impl App {
                 (self.chosen_albums().into_iter().flat_map(|x| self.lib.album_tracks(x)).collect(), a, true)
             }
             Some(Click::Pl(p)) => return self.pl_list_ctx(p, x, y),
+            Some(Click::AutoDj) => return self.dj_menu(x, y),
             _ => return self.ctx.take().is_some(),
         };
         let mut items = vec![("Play", Act::Play), ("Play next", Act::PlayNext), ("Add to queue", Act::Queue)];
         if !whole { items.push(("Go to album", Act::Album)); }
         items.push(("Go to artist", Act::Artist));
         items.push(("Show in folder", Act::Folder));
+        items.push(("Edit tags\u{2026}", Act::Tags));
         let tracks = self.pl_ctx(&mut items, tracks, x, y);
         self.ctx = Some(CtxMenu { x, y, items, tracks, album, whole });
         true
@@ -2066,6 +2213,14 @@ impl App {
                 if let Some(ar) = self.lib.artist_of_album(m.album) { self.select_tab(1); self.art_sel = Some(ar); self.art_alb = if m.whole { None } else { Some(m.album) }; self.list_reveal = true; }
             }
             Act::AddTo | Act::Unlist | Act::Rename | Act::Delete => self.pl_act(a, m),
+            Act::Tags => self.tag_open(m.tracks),
+            Act::Dj(k) => {
+                let (g, q) = self.dj_choices.clone();
+                self.dj = match k { 1 => Dj::Library, 2 => g.map(Dj::Genre).unwrap_or(Dj::Similar), 3 => q.map(Dj::Search).unwrap_or(Dj::Similar), _ => Dj::Similar };
+                // picks from the new source from here on: the ones Auto DJ queued but not yet reached go
+                self.autodj = true;
+                self.dj_fill();
+            }
             Act::Folder => {
                 if let Some(&t) = m.tracks.first() { let _ = std::process::Command::new("explorer").arg(format!("/select,{}", crate::dec::split_sub(&self.lib.path(t)).0.display())).spawn(); }
             }
@@ -2080,6 +2235,7 @@ impl App {
         };
         if v.is_empty() { self.queue = Queue::List(ids); self.qi = 0; self.playing = true; self.start(0.0); return; }
         let at = if next { (self.qi as usize + 1).min(v.len()) } else { v.len() };
+        if let Some(u) = &mut self.unshuffled { u.extend(ids.iter().copied()); }
         v.splice(at..at, ids);
         self.queue = Queue::List(v);
         if self.gen != 0 { self.send_next(); }
@@ -2154,6 +2310,8 @@ impl App {
     // ---------- keyboard
 
     fn key(&mut self, vk: u16, ctrl: bool) -> bool {
+        // the tag editor's fields take the keys while it's open (and the search box isn't)
+        if self.tags.is_some() { return self.tag_key(VIRTUAL_KEY(vk), ctrl) || true; } // the card is modal
         if let Some(r) = self.pl_key(vk, ctrl) { return r; }
         let k = VIRTUAL_KEY(vk);
         if ctrl && k == VK_G && self.tab != 2 { self.goto = Some(Vec::new()); self.focus = false; return true; }
@@ -2186,7 +2344,7 @@ impl App {
             else if !self.query.is_empty() { self.q_clear(); }
             else if self.pane.is_some() { self.pane = None; }
             else if !self.sel_albums.is_empty() { self.sel_albums.clear(); self.album_anchor = None; }
-            else if self.tab == 1 && self.art_alb.is_some() { self.art_alb = None; }
+            else if (self.tab == 1 || self.tab == GENRES) && self.art_alb.is_some() { self.art_alb = None; }
             else if self.tab != 1 && self.open.is_some() { self.open = None; }
             self.focus = false;
             return true;
@@ -2203,6 +2361,7 @@ impl App {
         true
     }
     fn type_char(&mut self, ch: u16) -> bool {
+        if self.tags.is_some() { return self.tag_char(ch); }
         if let Some(r) = self.pl_char(ch) { return r; }
         if let Some(g) = &mut self.goto {
             // digits (and the separators people type in big numbers) only, up to 20 digits: any 64-bit row
@@ -2449,6 +2608,10 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if with_app(|a| std::mem::take(&mut a.pick_folder)) == Some(true) {
                     if let Some(p) = setwin::pick_path(hwnd, true) { with_app(|a| { a.add_folder(p); a.save_session(); let _ = a.render(); }); repaint(hwnd); }
                 }
+                // the tag editor's "Change cover…"
+                if with_app(|a| std::mem::take(&mut a.pick_cover)) == Some(true) {
+                    if let Some(p) = setwin::pick_picture(hwnd, w!("Choose a cover")) { with_app(|a| { a.tag_cover_file(&p); let _ = a.render(); }); repaint(hwnd); }
+                }
                 match win {
                     Some(Hot::Min) => { let _ = ShowWindow(hwnd, SW_MINIMIZE); }
                     Some(Hot::Max) => { let _ = ShowWindow(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE }); }
@@ -2478,7 +2641,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
-                if with_app(|a| if a.sug_visible() { a.sb.shut = true; let _ = a.render(); true } else { false }) == Some(true) { repaint(hwnd); return LRESULT(0); }
+                if with_app(|a| if a.sug_visible() { a.sb.shut = true; let _ = a.render(); true } else { a.tags.is_some() }) == Some(true) { repaint(hwnd); return LRESULT(0); } // (the tag editor: the page stays put under it)
                 let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32;
                 let mut p = POINT { x: xy(lp).0, y: xy(lp).1 };
                 let _ = ScreenToClient(hwnd, &mut p);
@@ -2540,6 +2703,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         });
                         match r { Some(Some(r)) => { let _ = InvalidateRect(hwnd, Some(&r), false); } _ => repaint(hwnd) }
                     }
+                    12 => { let _ = KillTimer(hwnd, 12); with_app(|a| a.start_scan()); }
                     9 => {
                         // a scan's progress in the settings window, and on the welcome screen of an empty library
                         if with_app(|a| { a.render_settings(); a.lib.n_tracks == 0 && { let _ = a.render(); true } }) == Some(true) { repaint(hwnd); }
@@ -2666,7 +2830,13 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 redraw(hwnd, full);
                 return LRESULT(0);
             }
-            WM_DESTROY => { drag::unregister(hwnd); with_app(|a| { a.tick(); a.save_session(); }); PostQuitMessage(0); return LRESULT(0); }
+            WM_DESTROY => { drag::unregister(hwnd); with_app(|a| { a.tick(); a.listen_end(); a.save_session(); }); PostQuitMessage(0); return LRESULT(0); }
+            watch::WM_CHANGED => {
+                // a rescan once it's been quiet 4 s (not for Grovr's own tag writes: it rescans after those itself)
+                if with_app(|a| a.quiet_until.is_some_and(|t| Instant::now() < t)) != Some(true) { SetTimer(hwnd, 12, 4000, None); }
+                return LRESULT(0);
+            }
+            tagedit::WM_TAGS => { with_app(|a| { a.tag_progress(wp.0); let _ = a.render(); }); repaint(hwnd); return LRESULT(0); }
             drag::WM_DROPPED => {
                 let paths = drag::take_dropped();
                 if std::env::var("RT_DROPTEST").is_ok() { eprintln!("dropped: {paths:?}"); }

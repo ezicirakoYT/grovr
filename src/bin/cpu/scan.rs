@@ -44,11 +44,14 @@ pub fn spawn(folders: Vec<PathBuf>, dir: PathBuf, hwnd: isize, prog: Arc<Progres
 }
 
 #[derive(Default, Clone)]
-struct Meta { title: String, artist: String, album: String, aa: String, aa_exact: bool, year: String, disc: u32, no: u32, secs: f64, ok: bool }
+struct Meta { title: String, artist: String, album: String, aa: String, aa_exact: bool, year: String, genre: String, disc: u32, no: u32, secs: f64, ok: bool }
 
 fn digits(s: &str) -> u32 { s.trim().chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0) }
 
 fn apply(m: &mut Meta, tags: &[Tag]) {
+    // an original-release date only stands in for the year when there's no release date (whatever the tags' order)
+    let mut tags: Vec<&Tag> = tags.iter().collect();
+    tags.sort_by_key(|t| t.std_key == Some(StandardTagKey::OriginalDate));
     for t in tags {
         let v = t.value.to_string().trim().to_string();
         if v.is_empty() { continue; }
@@ -61,7 +64,12 @@ fn apply(m: &mut Meta, tags: &[Tag]) {
                 let exact = t.key.eq_ignore_ascii_case("albumartist");
                 if m.aa.is_empty() || (exact && !m.aa_exact) { m.aa = v; m.aa_exact = exact; }
             }
-            Some(StandardTagKey::Date | StandardTagKey::OriginalDate) if m.year.is_empty() => m.year = v.chars().take(4).collect(),
+            // a year only when it looks like one (not ID3's day-month TDAT "2801", nor TIME)
+            Some(StandardTagKey::Date | StandardTagKey::OriginalDate) if m.year.is_empty() && !crate::dec::tags::not_a_year(&t.key) => {
+                let y: String = v.chars().take(4).collect();
+                if y.len() == 4 && y.parse::<u32>().map_or(false, |n| n >= 1000) { m.year = y; }
+            }
+            Some(StandardTagKey::Genre) if m.genre.is_empty() => m.genre = v,
             Some(StandardTagKey::DiscNumber) if m.disc == 0 => m.disc = digits(&v),
             Some(StandardTagKey::TrackNumber) if m.no == 0 => m.no = digits(&v),
             _ => {}
@@ -76,11 +84,11 @@ pub(crate) fn art(p: &Path) -> Option<Vec<u8>> { read(p, true).1 }
 fn read(p: &Path, want_art: bool) -> (Meta, Option<Vec<u8>>) {
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let mut m = Meta::default();
-    if ext == "dsf" { return (read_dsf(p).unwrap_or_default(), None); }
+    if ext == "dsf" { return read_dsf(p, want_art).unwrap_or_default(); }
     // Grovr's own decoders read their formats' tags themselves
     if crate::dec::claims(p) {
         let Some(i) = crate::dec::probe(p) else { return (m, None) };
-        let m = Meta { title: i.title, artist: i.artist, album: i.album, aa_exact: !i.album_artist.is_empty(), aa: i.album_artist, year: i.year, disc: i.disc, no: i.track, secs: i.secs, ok: true };
+        let m = Meta { title: i.title, artist: i.artist, album: i.album, aa_exact: !i.album_artist.is_empty(), aa: i.album_artist, year: i.year, genre: i.genre, disc: i.disc, no: i.track, secs: i.secs, ok: true };
         return (m, if want_art { i.art } else { None });
     }
     let Ok(f) = std::fs::File::open(p) else { return (m, None) };
@@ -104,6 +112,17 @@ fn read(p: &Path, want_art: bool) -> (Meta, Option<Vec<u8>>) {
             (Some(n), _, Some(tb)) => { let x = tb.calc_time(n); x.seconds as f64 + x.frac }
             _ => 0.0,
         };
+    }
+    if ext == "wav" {
+        // symphonia reads a WAV's LIST/INFO only: its 'id3 ' chunk (where the tag editor writes) is fuller, and wins
+        if let Some(i) = crate::dec::wav64::probe(p) {
+            let put = |d: &mut String, s: String| if !s.is_empty() { *d = s };
+            put(&mut m.title, i.title); put(&mut m.artist, i.artist); put(&mut m.album, i.album); put(&mut m.year, i.year); put(&mut m.genre, i.genre);
+            if !i.album_artist.is_empty() { m.aa = i.album_artist; m.aa_exact = true; }
+            if i.track != 0 { m.no = i.track; }
+            if i.disc != 0 { m.disc = i.disc; }
+            if want_art && art.is_none() { art = i.art; }
+        }
     }
     if ext == "mp3" {
         if let Some(l) = mp3_cbr_len(p) { m.secs = l; }
@@ -156,6 +175,7 @@ fn id3_text(p: &Path, m: &mut Meta) {
             b"TDRC" | b"TYER" | b"TYE" if m.year.is_empty() => m.year = v.chars().take(4).collect(),
             b"TPOS" | b"TPA" if m.disc == 0 => m.disc = digits(&v),
             b"TRCK" | b"TRK" if m.no == 0 => m.no = digits(&v),
+            b"TCON" | b"TCO" if m.genre.is_empty() => m.genre = v,
             _ => {}
         }
         i += head + sz;
@@ -188,7 +208,7 @@ fn mp3_cbr_len(p: &Path) -> Option<f64> {
 }
 
 /// DSF: the length from its header, the tags from the ID3 block its header points to.
-fn read_dsf(p: &Path) -> Option<Meta> {
+fn read_dsf(p: &Path, want_art: bool) -> Option<(Meta, Option<Vec<u8>>)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(p).ok()?;
     let mut h = [0u8; 92];
@@ -198,12 +218,17 @@ fn read_dsf(p: &Path) -> Option<Meta> {
     let fs = u32::from_le_bytes(h[56..60].try_into().ok()?);
     let n = u64::from_le_bytes(h[64..72].try_into().ok()?);
     let mut m = Meta { secs: if fs > 0 { n as f64 / fs as f64 } else { 0.0 }, ok: true, ..Default::default() };
+    let mut art = None;
     if id3 > 0 && f.seek(SeekFrom::Start(id3)).is_ok() {
         let mut mss = MediaSourceStream::new(Box::new(f), Default::default());
         let mut b = MetadataBuilder::new();
-        if symphonia_metadata::id3v2::read_id3v2(&mut mss, &mut b).is_ok() { apply(&mut m, b.metadata().tags()); }
+        if symphonia_metadata::id3v2::read_id3v2(&mut mss, &mut b).is_ok() {
+            let md = b.metadata();
+            apply(&mut m, md.tags());
+            if want_art { art = md.visuals().first().map(|v| v.data.to_vec()); }
+        }
     }
-    Some(m)
+    Some((m, art))
 }
 
 /// A stable number for a path (covers are named by their album folder, so a rescan reuses them).
@@ -289,6 +314,33 @@ fn majority<'a>(it: impl Iterator<Item = &'a str> + Clone, n: usize) -> Option<S
 fn clean(s: &str) -> String { s.replace(['\r', '\n'], " ").trim().to_string() }
 fn junk(s: &str) -> bool { let t = s.trim().to_lowercase(); t.is_empty() || t == "<?>" || t == "unknown" }
 
+/// ID3v1's numbered genres (ID3v2 TCON may say "(17)" or "17" for Rock).
+const ID3_GENRES: [&str; 80] = ["Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop", "Jazz", "Metal", "New Age", "Oldies",
+    "Other", "Pop", "R&B", "Rap", "Reggae", "Rock", "Techno", "Industrial", "Alternative", "Ska", "Death Metal", "Pranks", "Soundtrack", "Euro-Techno",
+    "Ambient", "Trip-Hop", "Vocal", "Jazz+Funk", "Fusion", "Trance", "Classical", "Instrumental", "Acid", "House", "Game", "Sound Clip", "Gospel", "Noise",
+    "Alternative Rock", "Bass", "Soul", "Punk", "Space", "Meditative", "Instrumental Pop", "Instrumental Rock", "Ethnic", "Gothic", "Darkwave",
+    "Techno-Industrial", "Electronic", "Pop-Folk", "Eurodance", "Dream", "Southern Rock", "Comedy", "Cult", "Gangsta", "Top 40", "Christian Rap",
+    "Pop/Funk", "Jungle", "Native American", "Cabaret", "New Wave", "Psychedelic", "Rave", "Showtunes", "Trailer", "Lo-Fi", "Tribal", "Acid Punk",
+    "Acid Jazz", "Polka", "Retro", "Musical", "Rock & Roll", "Hard Rock"];
+/// The genres a tag holds: several are split ("Rock;Metalcore", "Rock / Pop", "Rock, Pop"), ID3's numbers become
+/// names, "(17)Rock" keeps the name.
+fn genres_of(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split([';', '/', ',', '\0', '|']) {
+        let mut g = part.trim();
+        // "(17)" or "(17)Rock": the name after it, else the number's name
+        let mut num: Option<usize> = None;
+        while let Some(rest) = g.strip_prefix('(') {
+            let Some(end) = rest.find(')') else { break };
+            if let Ok(n) = rest[..end].parse::<usize>() { num = num.or(Some(n)); }
+            g = rest[end + 1..].trim();
+        }
+        let name = if !g.is_empty() { if let Ok(n) = g.parse::<usize>() { ID3_GENRES.get(n).map(|s| s.to_string()) } else { Some(g.to_string()) } } else { num.and_then(|n| ID3_GENRES.get(n)).map(|s| s.to_string()) };
+        if let Some(n) = name.map(|n| clean(&n)).filter(|n| !n.is_empty() && !junk(n)) { if !out.iter().any(|o| o.eq_ignore_ascii_case(&n)) { out.push(n); } }
+    }
+    out
+}
+
 struct Album { dir: PathBuf, section: usize, title: String, artist: String, year: String, added: i64, tracks: Vec<usize>, cover: i64 }
 struct Track { path: PathBuf, m: Meta, album: usize, title: String, artist: String, fmt: String }
 
@@ -336,6 +388,8 @@ fn run(folders: &[PathBuf], dir: &Path, prog: &Progress) -> Result<(), String> {
         }
     });
     let metas: Vec<Meta> = metas.into_iter().map(|m| m.into_inner().unwrap()).collect();
+    // files that couldn't be read (the Playlists tab's "Unreadable files" lists them)
+    let problems: Vec<(PathBuf, &str)> = files.iter().zip(&metas).filter(|(_, m)| !m.ok).map(|(p, _)| (p.clone(), if std::fs::metadata(crate::dec::split_sub(p).0).map(|m| m.len() == 0).unwrap_or(true) { "empty file" } else { "can't be read" })).collect();
     let idx: HashMap<&Path, usize> = files.iter().enumerate().map(|(i, p)| (p.as_path(), i)).collect();
     let mut size = 0u64;
     for p in &files { size += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0); }
@@ -445,7 +499,7 @@ fn run(folders: &[PathBuf], dir: &Path, prog: &Progress) -> Result<(), String> {
     });
     for (a, c) in albums.iter_mut().zip(covers) { a.cover = c.into_inner().unwrap(); }
     prog.phase.store(4, Relaxed);
-    write(dir, folders, &sections, &albums, &tracks, size)
+    write(dir, folders, &sections, &albums, &tracks, size, &problems)
 }
 
 fn walk_images(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
@@ -466,14 +520,17 @@ CREATE TABLE albums(id INTEGER PRIMARY KEY, title TEXT, artist TEXT, year TEXT, 
   nt TEXT, na TEXT, n_tracks INTEGER, multi_disc INTEGER, o_title INTEGER, o_year INTEGER, o_added INTEGER,
   s_artist INTEGER, s_title INTEGER, s_year INTEGER, s_added INTEGER);
 CREATE TABLE tracks(id INTEGER PRIMARY KEY, album INTEGER, pos INTEGER, disc INTEGER, no INTEGER, title TEXT, artist TEXT,
-  secs REAL, format TEXT, lp TEXT, nt TEXT, na TEXT, path TEXT, sx TEXT, fd TEXT);
+  secs REAL, format TEXT, lp TEXT, nt TEXT, na TEXT, path TEXT, sx TEXT, fd TEXT, genre TEXT, gn TEXT, tagless INTEGER);
 CREATE TABLE artists(id INTEGER PRIMARY KEY, name TEXT, nn TEXT, n_albums INTEGER, n_tracks INTEGER, secs INTEGER,
   cover INTEGER, pic INTEGER, backdrop INTEGER, years TEXT, bio TEXT);
 CREATE TABLE artist_albums(artist INTEGER, pos INTEGER, album INTEGER, PRIMARY KEY(artist, pos)) WITHOUT ROWID;
 CREATE TABLE artist_tracks(artist INTEGER, pos INTEGER, track INTEGER, PRIMARY KEY(artist, pos)) WITHOUT ROWID;
 CREATE TABLE lyrics(track INTEGER, t REAL, text TEXT);
 CREATE TABLE lyric_s(track INTEGER PRIMARY KEY, s TEXT);
-CREATE TABLE user_tracks(track INTEGER PRIMARY KEY, loved INTEGER DEFAULT 0, rating INTEGER DEFAULT 0);
+CREATE TABLE user_tracks(track INTEGER PRIMARY KEY, loved INTEGER DEFAULT 0, rating INTEGER DEFAULT 0, plays INTEGER DEFAULT 0, skips INTEGER DEFAULT 0, last_played INTEGER DEFAULT 0);
+CREATE TABLE genres(id INTEGER PRIMARY KEY, name TEXT, nn TEXT, n_albums INTEGER, n_tracks INTEGER, cover INTEGER);
+CREATE TABLE genre_albums(genre INTEGER, pos INTEGER, album INTEGER, PRIMARY KEY(genre, pos)) WITHOUT ROWID;
+CREATE TABLE problems(path TEXT, why TEXT);
 CREATE TABLE folders(id INTEGER PRIMARY KEY, parent INTEGER, name TEXT, n_folders INTEGER, n_tracks INTEGER, n_all INTEGER, album INTEGER, cover_album INTEGER);
 CREATE TABLE folder_children(parent INTEGER, pos INTEGER, child INTEGER, PRIMARY KEY(parent, pos)) WITHOUT ROWID;
 CREATE TABLE folder_tracks(folder INTEGER, pos INTEGER, track INTEGER, name TEXT, PRIMARY KEY(folder, pos)) WITHOUT ROWID;
@@ -487,7 +544,7 @@ CREATE INDEX albums_title ON albums(o_title); CREATE INDEX albums_year ON albums
 CREATE INDEX albums_s_artist ON albums(section, s_artist); CREATE INDEX albums_s_title ON albums(section, s_title);
 CREATE INDEX albums_s_year ON albums(section, s_year); CREATE INDEX albums_s_added ON albums(section, s_added);
 CREATE INDEX tracks_album ON tracks(album, pos); CREATE INDEX artist_albums_album ON artist_albums(album);
-CREATE INDEX lyrics_track ON lyrics(track); CREATE INDEX folder_children_child ON folder_children(child);
+CREATE INDEX lyrics_track ON lyrics(track); CREATE INDEX folder_children_child ON folder_children(child); CREATE INDEX genre_albums_album ON genre_albums(album);
 ";
 
 fn ranks(n: usize, key: impl Fn(usize) -> (String, String)) -> Vec<u64> {
@@ -514,7 +571,7 @@ fn artist_key(n: &str) -> String {
     if k.starts_with("variousartist") { "variousartists".into() } else { k }
 }
 
-fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Album], src_tracks: &[Track], size: u64) -> Result<(), String> {
+fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Album], src_tracks: &[Track], size: u64, problems: &[(PathBuf, &str)]) -> Result<(), String> {
     let e = |x: rusqlite::Error| x.to_string();
     let yr = |y: &str| if y.is_empty() { "9999".to_string() } else { y.to_string() };
     // albums in the Artist order (unknown artist last, then artist, year, title): their ids
@@ -563,7 +620,7 @@ fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Alb
     // pictures and bios from the library being replaced, matched by name
     let old = Connection::open_with_flags(dir.join("library.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok();
     let mut info: HashMap<String, (Option<Vec<u8>>, Option<Vec<u8>>, String)> = HashMap::new();
-    let mut user: HashMap<PathBuf, (i64, i64)> = HashMap::new();
+    let mut user: HashMap<PathBuf, [i64; 5]> = HashMap::new(); // loved, rating, plays, skips, last played
     let mut state: Vec<(String, String)> = Vec::new();
     if let Some(o) = &old {
         let root: String = o.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0)).unwrap_or_default();
@@ -576,9 +633,12 @@ fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Alb
                 info.insert(nn, (p, b, bio));
             }
         }
-        if let Ok(mut st) = o.prepare("SELECT t.path, u.loved, u.rating FROM user_tracks u JOIN tracks t ON t.id = u.track") {
-            let rows: Vec<(String, i64, i64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|x| x.flatten().collect()).unwrap_or_default();
-            for (p, l, r) in rows { user.insert(Path::new(&root).join(p), (l, r)); }
+        // (libraries before version 10 kept hearts and stars only)
+        let full = o.prepare("SELECT t.path, u.loved, u.rating, coalesce(u.plays, 0), coalesce(u.skips, 0), coalesce(u.last_played, 0) FROM user_tracks u JOIN tracks t ON t.id = u.track");
+        let st = full.or_else(|_| o.prepare("SELECT t.path, u.loved, u.rating, 0, 0, 0 FROM user_tracks u JOIN tracks t ON t.id = u.track"));
+        if let Ok(mut st) = st {
+            let rows: Vec<(String, [i64; 5])> = st.query_map([], |r| Ok((r.get(0)?, [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?]))).map(|x| x.flatten().collect()).unwrap_or_default();
+            for (p, u) in rows { user.insert(Path::new(&root).join(p), u); }
         }
         if let Ok(mut st) = o.prepare("SELECT key, value FROM state") { state = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|x| x.flatten().collect()).unwrap_or_default(); }
     }
@@ -600,11 +660,11 @@ fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Alb
             st.execute(params![i as i64, a.title, a.artist, a.year, a.section as i64, a.added, a.cover, norm(&a.title), norm(&a.artist), a.tracks.len() as i64, multi as i64,
                 o_title[i] as i64, o_year[i] as i64, o_added[i] as i64, secr[0][i] as i64, secr[1][i] as i64, secr[2][i] as i64, secr[3][i] as i64]).map_err(e)?;
         }
-        let mut st = db.prepare("INSERT INTO tracks VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'',?10,?11,?12,?13,?14)").map_err(e)?;
+        let mut st = db.prepare("INSERT INTO tracks VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'',?10,?11,?12,?13,?14,?15,?16,?17)").map_err(e)?;
         let mut sls = db.prepare("INSERT INTO lyric_s VALUES(?1,?2)").map_err(e)?;
         let mut pos: HashMap<usize, usize> = HashMap::new();
         for a in &albums { for (k, &t) in a.tracks.iter().enumerate() { pos.insert(t, k); } }
-        let mut ust = db.prepare("INSERT INTO user_tracks VALUES(?1,?2,?3)").map_err(e)?;
+        let mut ust = db.prepare("INSERT INTO user_tracks VALUES(?1,?2,?3,?4,?5,?6)").map_err(e)?;
         let mut lst = db.prepare("INSERT INTO lyrics VALUES(?1,?2,?3)").map_err(e)?;
         for (i, t) in tracks.iter().enumerate() {
             let src = to[i];
@@ -615,9 +675,13 @@ fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Alb
             let dirp = t.path.parent().unwrap_or(&t.path);
             let fd = folders.iter().find_map(|r| dirp.strip_prefix(r).ok()).map(|rel| rel.iter().map(|c| norm(&c.to_string_lossy())).filter(|c| !c.is_empty()).collect::<Vec<_>>().join("|")).unwrap_or_default();
             let (nt, na) = (norm(&t.title), norm(&t.artist));
-            let sx = [nt.as_str(), na.as_str(), &norm(&al.title), &norm(&al.artist), &norm(&al.year), &fd].join("|");
-            st.execute(params![i as i64, aid[&t.album] as i64, pos[&src] as i64, t.m.disc.max(1) as i64, t.m.no as i64, t.title, t.artist, t.m.secs, t.fmt, nt, na, t.path.to_string_lossy(), sx, fd]).map_err(e)?;
-            if let Some((l, r)) = user.get(&t.path) { ust.execute(params![i as i64, l, r]).map_err(e)?; }
+            let gs = genres_of(&t.m.genre);
+            let gn = gs.iter().map(|g| norm(g)).collect::<Vec<_>>().join("|");
+            let sx = [nt.as_str(), na.as_str(), &norm(&al.title), &norm(&al.artist), &norm(&al.year), &fd, &gn].join("|");
+            // which tags the file lacks (the health lists): 1 title, 2 artist, 4 album
+            let tagless = (t.m.title.trim().is_empty() as i64) | ((junk(&t.m.artist) as i64) << 1) | ((t.m.album.trim().is_empty() as i64) << 2);
+            st.execute(params![i as i64, aid[&t.album] as i64, pos[&src] as i64, t.m.disc.max(1) as i64, t.m.no as i64, t.title, t.artist, t.m.secs, t.fmt, nt, na, t.path.to_string_lossy(), sx, fd, gs.join("; "), gn, tagless]).map_err(e)?;
+            if let Some(u) = user.get(&t.path) { ust.execute(params![i as i64, u[0], u[1], u[2], u[3], u[4]]).map_err(e)?; }
             // lyrics: a .lrc file beside the track ([mm:ss.xx] lines)
             if let Ok(txt) = std::fs::read(t.path.with_extension("lrc")) {
                 let mut ls = String::new();
@@ -711,7 +775,40 @@ fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Alb
         }
         let mut sm = db.prepare("INSERT INTO meta VALUES(?1,?2)").map_err(e)?;
         sm.execute(params!["size", size.to_string()]).map_err(e)?;
-        sm.execute(params!["version", "9"]).map_err(e)?;
+        sm.execute(params!["version", "10"]).map_err(e)?;
+        // genres: each spelling folded to one (the most common way it's written), with their albums in the Artist
+        // order and the album with the most tracks for a picture; most albums first
+        {
+            struct G { names: HashMap<String, usize>, albums: Vec<usize>, tracks: usize }
+            let mut gm: Vec<G> = Vec::new();
+            let mut gi: HashMap<String, usize> = HashMap::new();
+            for (i, t) in tracks.iter().enumerate() {
+                let _ = i;
+                for g in genres_of(&t.m.genre) {
+                    let k = norm(&g);
+                    if k.is_empty() { continue; }
+                    let j = *gi.entry(k).or_insert_with(|| { gm.push(G { names: HashMap::new(), albums: Vec::new(), tracks: 0 }); gm.len() - 1 });
+                    *gm[j].names.entry(g).or_default() += 1;
+                    gm[j].tracks += 1;
+                    let a = aid[&t.album];
+                    if gm[j].albums.last() != Some(&a) && !gm[j].albums.contains(&a) { gm[j].albums.push(a); }
+                }
+            }
+            let mut order: Vec<usize> = (0..gm.len()).collect();
+            order.sort_by_key(|&j| (usize::MAX - gm[j].albums.len(), usize::MAX - gm[j].tracks));
+            let mut sg = db.prepare("INSERT INTO genres VALUES(?1,?2,?3,?4,?5,?6)").map_err(e)?;
+            let mut sga = db.prepare("INSERT INTO genre_albums VALUES(?1,?2,?3)").map_err(e)?;
+            for (id, &j) in order.iter().enumerate() {
+                let g = &mut gm[j];
+                g.albums.sort_unstable();
+                let name = g.names.iter().max_by_key(|(n, c)| (**c, std::cmp::Reverse((*n).clone()))).map(|(n, _)| n.clone()).unwrap_or_default();
+                let cover = g.albums.iter().copied().filter(|&a| albums[a].cover >= 0).max_by_key(|&a| albums[a].tracks.len()).map(|a| a as i64).unwrap_or(-1);
+                sg.execute(params![id as i64, name, norm(&name), g.albums.len() as i64, g.tracks as i64, cover]).map_err(e)?;
+                for (k, &a) in g.albums.iter().enumerate() { sga.execute(params![id as i64, k as i64, a as i64]).map_err(e)?; }
+            }
+        }
+        let mut sp = db.prepare("INSERT INTO problems VALUES(?1,?2)").map_err(e)?;
+        for (p, why) in problems { sp.execute(params![p.to_string_lossy(), why]).map_err(e)?; }
         sm.execute(params!["root", ""]).map_err(e)?; // paths are absolute
         let mut ss = db.prepare("INSERT INTO state VALUES(?1,?2)").map_err(e)?;
         for (k, v) in &state { ss.execute(params![k, v]).map_err(e)?; }

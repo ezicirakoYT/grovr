@@ -20,7 +20,30 @@ pub struct ArtistRow { pub name: String, pub n_albums: u64, pub n_tracks: u64, p
 
 /// The lists the UI shows. Each has a length and is read by rank ranges.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum List { Albums, Section(u64), Artists, Tracks, ArtistAlbums(u64), #[allow(dead_code)] ArtistTracks(u64), Folders(u64), FolderFiles(u64) }
+pub enum List { Albums, Section(u64), Artists, Tracks, ArtistAlbums(u64), #[allow(dead_code)] ArtistTracks(u64), Folders(u64), FolderFiles(u64), Genres, GenreAlbums(u64) }
+
+/// Where Auto DJ picks from (main.rs Dj, as the library answers it).
+pub enum DjFrom<'a> { Similar(u64), Library, Genre(&'a str), Search(&'a str) }
+/// A song Auto DJ may pick: its artist (search key), how much it's wanted, when it was last heard.
+pub struct Cand { pub id: u64, pub artist: String, pub weight: f64, pub last: i64 }
+
+/// A genre as the Genres tab shows it. cover: the album whose cover stands for it.
+pub struct GenreRow { pub name: String, pub n_albums: u64, pub n_tracks: u64, pub cover: Option<u64> }
+
+/// The lists the Playlists tab makes from the library itself (no tracks of their own).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Smart { RecentlyAdded, MostPlayed, RecentlyPlayed, NeverPlayed, Loved, TopRated, MissingTags, NoCover, Duplicates }
+impl Smart {
+    pub const ALL: [Smart; 9] = [Smart::RecentlyAdded, Smart::MostPlayed, Smart::RecentlyPlayed, Smart::NeverPlayed, Smart::Loved, Smart::TopRated, Smart::MissingTags, Smart::NoCover, Smart::Duplicates];
+    pub fn name(self) -> &'static str {
+        match self {
+            Smart::RecentlyAdded => "Recently added", Smart::MostPlayed => "Most played", Smart::RecentlyPlayed => "Recently played", Smart::NeverPlayed => "Never played",
+            Smart::Loved => "Loved", Smart::TopRated => "Top rated", Smart::MissingTags => "Missing tags", Smart::NoCover => "No cover art", Smart::Duplicates => "Possible duplicates",
+        }
+    }
+    /// The library-health ones (shown under their own heading, only when they hold something).
+    pub fn health(self) -> bool { matches!(self, Smart::MissingTags | Smart::NoCover | Smart::Duplicates) }
+}
 
 const SORT_COL: [&str; 4] = ["id", "o_title", "o_year", "o_added"];
 const SEC_COL: [&str; 4] = ["s_artist", "s_title", "s_year", "s_added"];
@@ -39,9 +62,10 @@ pub struct Library {
     pub dir: PathBuf,
     pub size: u64,
     pub sections: Vec<String>,
-    pub n_albums: u64, pub n_tracks: u64, pub n_artists: u64,
+    pub n_albums: u64, pub n_tracks: u64, pub n_artists: u64, pub n_genres: u64,
     sort: usize,
     v9: bool, // the library has the search columns of version 9 (sx, fd, lyric_s); older ones are searched without
+    pub v10: bool, // and version 10's genres, tag flags and problem files
     filtered: bool, // a search is active: its matches are in temp tables v_albums / v_artists / v_tracks
     build: Option<Build>, // a broad search still being written, a slice at a time
     /// RT_FAKE=<n>: the Tracks list pretends to hold n rows (each one a real track, repeated) — for testing scrolling at
@@ -51,6 +75,7 @@ pub struct Library {
     albums: RefCell<HashMap<u64, Rc<AlbumRow>>>,
     tracks: RefCell<HashMap<u64, Rc<TrackRow>>>,
     artists: RefCell<HashMap<u64, Rc<ArtistRow>>>,
+    genres: RefCell<HashMap<u64, Rc<GenreRow>>>,
     folders: RefCell<HashMap<u64, Rc<FolderRow>>>,
     discs: RefCell<HashMap<u64, Rc<Vec<(u16, u64)>>>>,
     first_cover: RefCell<HashMap<u64, Option<u64>>>,
@@ -155,9 +180,9 @@ pub fn marks(s: &str, words: &[String]) -> Vec<(usize, usize)> {
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Query { pub words: Vec<String>, pub phrase: String, filters: Vec<Filter> }
 #[derive(Clone, Debug, PartialEq)]
-enum Filter { Text(Field, String), Year(i64, i64), Rating(i64, i64), Loved }
+enum Filter { Text(Field, String), Year(i64, i64), Rating(i64, i64), Plays(i64, i64), Loved }
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Field { Artist, Album, Title, Folder, Format, Lyrics }
+enum Field { Artist, Album, Title, Folder, Format, Lyrics, Genre }
 
 impl Query {
     pub fn parse(q: &str) -> Query {
@@ -179,7 +204,7 @@ impl Query {
                 let v = v.trim_matches('"');
                 let field = match key.as_str() {
                     "artist" | "by" => Some(Field::Artist), "album" => Some(Field::Album), "title" | "track" | "song" => Some(Field::Title),
-                    "folder" | "path" => Some(Field::Folder), "format" | "type" | "codec" => Some(Field::Format), "lyrics" | "lyric" => Some(Field::Lyrics), _ => None,
+                    "folder" | "path" => Some(Field::Folder), "format" | "type" | "codec" => Some(Field::Format), "lyrics" | "lyric" => Some(Field::Lyrics), "genre" => Some(Field::Genre), _ => None,
                 };
                 let num = |v: &str| v.trim().parse::<i64>().ok();
                 let range = |v: &str| -> Option<(i64, i64)> {
@@ -189,13 +214,14 @@ impl Query {
                         _ => match v.split_once('-') { Some((a, b)) => Some((num(a)?, num(b)?)), None => num(v).map(|n| (n, n)) },
                     }
                 };
-                let known = field.is_some() || matches!(key.as_str(), "year" | "rating" | "stars" | "is");
+                let known = field.is_some() || matches!(key.as_str(), "year" | "rating" | "stars" | "plays" | "played" | "is");
                 if known {
                     // a filter still being typed ("artist:", "year>") asks nothing yet
                     match (field, key.as_str()) {
                         (Some(f), _) => { let v = norm(v); if !v.is_empty() { out.filters.push(Filter::Text(f, v)); } }
                         (_, "year") => if let Some((a, b)) = range(v) { out.filters.push(Filter::Year(a, b)); },
                         (_, "rating" | "stars") => if let Some((a, b)) = range(v) { out.filters.push(Filter::Rating(a, b)); },
+                        (_, "plays" | "played") => if let Some((a, b)) = range(v) { out.filters.push(Filter::Plays(a, b)); },
                         _ => match v.to_lowercase().as_str() {
                             "loved" | "liked" | "favorite" | "favourite" | "heart" => out.filters.push(Filter::Loved),
                             "rated" => out.filters.push(Filter::Rating(1, i64::MAX)),
@@ -214,7 +240,7 @@ impl Query {
     /// The strings to mark in what a search shows: its words and its text filters' values.
     pub fn marks(&self) -> Vec<String> {
         let mut v = self.words.clone();
-        for f in &self.filters { if let Filter::Text(k, x) = f { if *k != Field::Lyrics && *k != Field::Format { v.push(x.clone()); } } }
+        for f in &self.filters { if let Filter::Text(k, x) = f { if !matches!(k, Field::Lyrics | Field::Format | Field::Genre) { v.push(x.clone()); } } }
         v
     }
     /// The text a lyrics search looks for: a lyrics: filter, else the plain words as one phrase.
@@ -244,11 +270,15 @@ impl Library {
         let one = |q: &str| db.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64;
         // ids are dense (0..n), so the counts are the largest id + 1: an index seek, not a 10M-row count
         let (n_albums, n_tracks, n_artists) = (one("SELECT coalesce(max(id) + 1, 0) FROM albums"), one("SELECT coalesce(max(id) + 1, 0) FROM tracks"), one("SELECT coalesce(max(id) + 1, 0) FROM artists"));
+        let n_genres = one("SELECT coalesce(max(id) + 1, 0) FROM genres");
+        // plays, skips and when last played: counted from now on, even before the rescan that carries them over
+        for c in ["plays", "skips", "last_played"] { let _ = db.execute_batch(&format!("ALTER TABLE user_tracks ADD COLUMN {c} INTEGER DEFAULT 0")); }
         let size = db.query_row("SELECT value FROM meta WHERE key='size'", [], |r| r.get::<_, String>(0)).ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let sections = db.prepare("SELECT name FROM sections ORDER BY id").and_then(|mut s| s.query_map([], |r| r.get(0))?.collect()).unwrap_or_default();
         let v9 = ver.parse::<u32>().unwrap_or(1) >= 9;
-        Library { db, dir, size, sections, n_albums, n_tracks, n_artists, sort: 0, v9, filtered: false, build: None, fake: std::env::var("RT_FAKE").ok().and_then(|v| v.replace(',', "").parse().ok()), counts: RefCell::default(),
-            albums: RefCell::default(), tracks: RefCell::default(), artists: RefCell::default(), folders: RefCell::default(), discs: RefCell::default(), first_cover: RefCell::default(), secs: RefCell::default() }
+        let v10 = ver.parse::<u32>().unwrap_or(1) >= 10;
+        Library { db, dir, size, sections, n_albums, n_tracks, n_artists, n_genres, sort: 0, v9, v10, filtered: false, build: None, fake: std::env::var("RT_FAKE").ok().and_then(|v| v.replace(',', "").parse().ok()), counts: RefCell::default(),
+            albums: RefCell::default(), tracks: RefCell::default(), artists: RefCell::default(), genres: RefCell::default(), folders: RefCell::default(), discs: RefCell::default(), first_cover: RefCell::default(), secs: RefCell::default() }
     }
 
     /// The scanner version that wrote this library (the Python tools wrote 1).
@@ -310,6 +340,16 @@ impl Library {
             album: r.get(0)?, disc: r.get(1)?, no: r.get(2)?, title: r.get(3)?, artist: r.get(4)?, secs: r.get::<_, f64>(5)? as f32, format: r.get(6)? }))
             .unwrap_or(TrackRow { album: 0, disc: 1, no: 0, title: String::new(), artist: String::new(), secs: 0.0, format: String::new() }));
         let mut c = self.tracks.borrow_mut();
+        if c.len() > CACHE_MAX { c.clear(); }
+        c.insert(id, r.clone());
+        r
+    }
+    pub fn genre(&self, id: u64) -> Rc<GenreRow> {
+        if let Some(r) = self.genres.borrow().get(&id) { return r.clone(); }
+        let r = Rc::new(self.db.query_row("SELECT name, n_albums, n_tracks, cover FROM genres WHERE id=?", [id], |r| Ok(GenreRow {
+            name: r.get(0)?, n_albums: r.get::<_, i64>(1)? as u64, n_tracks: r.get::<_, i64>(2)? as u64, cover: r.get::<_, i64>(3).ok().filter(|&c| c >= 0).map(|c| c as u64) }))
+            .unwrap_or(GenreRow { name: String::new(), n_albums: 0, n_tracks: 0, cover: None }));
+        let mut c = self.genres.borrow_mut();
         if c.len() > CACHE_MAX { c.clear(); }
         c.insert(id, r.clone());
         r
@@ -403,6 +443,8 @@ impl Library {
             (List::Tracks, true) => self.q1("SELECT count(*) FROM v_tracks", 0),
             (List::Section(s), true) => self.q1("SELECT count(*) FROM v_albums WHERE section=?", s),
             (List::ArtistAlbums(a), _) => self.q1("SELECT n_albums FROM artists WHERE id=?", a),
+            (List::Genres, _) => self.n_genres,
+            (List::GenreAlbums(g), _) => self.q1("SELECT n_albums FROM genres WHERE id=?", g),
             (List::ArtistTracks(a), _) => self.q1("SELECT n_tracks FROM artists WHERE id=?", a),
             (List::Folders(f), _) => self.folder(f).n_folders,
             (List::FolderFiles(f), _) => self.folder(f).n_tracks,
@@ -430,6 +472,8 @@ impl Library {
             (List::Artists, true) => ("SELECT id FROM v_artists WHERE rank >= ?1 AND rank < ?2 ORDER BY rank".into(), None),
             (List::Tracks, true) => ("SELECT id FROM v_tracks WHERE rank >= ?1 AND rank < ?2 ORDER BY rank".into(), None),
             (List::ArtistAlbums(a), _) => ("SELECT album FROM artist_albums WHERE artist = ?3 AND pos >= ?1 AND pos < ?2 ORDER BY pos".into(), Some(a)),
+            (List::Genres, _) => ("SELECT id FROM genres WHERE id >= ?1 AND id < ?2 ORDER BY id".into(), None),
+            (List::GenreAlbums(g), _) => ("SELECT album FROM genre_albums WHERE genre = ?3 AND pos >= ?1 AND pos < ?2 ORDER BY pos".into(), Some(g)),
             (List::ArtistTracks(a), _) => ("SELECT track FROM artist_tracks WHERE artist = ?3 AND pos >= ?1 AND pos < ?2 ORDER BY pos".into(), Some(a)),
             (List::Folders(f), _) => ("SELECT child FROM folder_children WHERE parent = ?3 AND pos >= ?1 AND pos < ?2 ORDER BY pos".into(), Some(f)),
             (List::FolderFiles(f), _) => ("SELECT track FROM folder_tracks WHERE folder = ?3 AND pos >= ?1 AND pos < ?2 ORDER BY pos".into(), Some(f)),
@@ -451,6 +495,8 @@ impl Library {
             (List::Artists, true) => "SELECT rank FROM v_artists WHERE id=?1".into(),
             (List::Tracks, true) => "SELECT rank FROM v_tracks WHERE id=?1".into(),
             (List::ArtistAlbums(a), _) => format!("SELECT pos FROM artist_albums WHERE artist={a} AND album=?1"),
+            (List::Genres, _) => return (id < self.n_genres).then_some(id),
+            (List::GenreAlbums(g), _) => format!("SELECT pos FROM genre_albums WHERE genre={g} AND album=?1"),
             (List::ArtistTracks(a), _) => format!("SELECT pos FROM artist_tracks WHERE artist={a} AND track=?1"),
             (List::Folders(f), _) => format!("SELECT pos FROM folder_children WHERE parent={f} AND child=?1"),
             (List::FolderFiles(f), _) => format!("SELECT pos FROM folder_tracks WHERE folder={f} AND track=?1"),
@@ -533,12 +579,14 @@ impl Library {
                 Filter::Text(Field::Title, v) => format!("instr(t.nt, '{v}')"),
                 Filter::Text(Field::Folder, v) => if self.v9 { format!("instr(t.fd, '{v}')") } else { format!("instr(lower(t.path), '{v}')") },
                 Filter::Text(Field::Format, v) => format!("instr(lower(t.format), '{v}')"),
+                Filter::Text(Field::Genre, v) => if self.v10 { format!("instr(t.gn, '{v}')") } else { "0".into() },
                 Filter::Text(Field::Lyrics, v) => if self.v9 {
                     if v.chars().count() >= 3 { format!("t.id IN (SELECT rowid FROM lyric_fts WHERE lyric_fts MATCH '\"{v}\"')") } else { format!("t.id IN (SELECT track FROM lyric_s WHERE instr(s, '{v}'))") }
                 } else { format!("t.id IN (SELECT track FROM lyrics WHERE instr(lower(text), '{v}'))") },
                 Filter::Year(a, b) => format!("CAST(al.year AS INTEGER) BETWEEN {a} AND {b}"),
                 Filter::Rating(a, b) => format!("coalesce((SELECT rating FROM user_tracks WHERE track = t.id), 0) BETWEEN {a} AND {b}"),
                 Filter::Loved => "coalesce((SELECT loved FROM user_tracks WHERE track = t.id), 0) = 1".into(),
+                Filter::Plays(a, b) => format!("coalesce((SELECT plays FROM user_tracks WHERE track = t.id), 0) BETWEEN {a} AND {b}"),
             });
         }
         if c.is_empty() { "1".into() } else { c.join(" AND ") }
@@ -644,6 +692,97 @@ impl Library {
         let _ = self.db.execute_batch("BEGIN");
         for (k, v) in kv { let _ = self.db.execute("INSERT INTO state(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=?2", params![k, v]); }
         let _ = self.db.execute_batch("COMMIT");
+    }
+    /// What the tag editor starts from: title, artist, album, album artist, year, track, disc, genre (as the
+    /// library has them).
+    pub fn tag_values(&self, t: u64) -> [String; 8] {
+        self.db.query_row("SELECT t.title, t.artist, al.title, al.artist, al.year, t.no, t.disc, coalesce(t.genre, '') FROM tracks t JOIN albums al ON al.id = t.album WHERE t.id = ?1", [t], |r| {
+            let num = |v: i64| if v > 0 { v.to_string() } else { String::new() };
+            Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, num(r.get(5)?), num(r.get(6)?), r.get(7)?])
+        }).unwrap_or_default()
+    }
+    /// The first genre a track is tagged with (Auto DJ's "Genre" choice).
+    pub fn genre_of_track(&self, t: u64) -> Option<String> {
+        if !self.v10 { return None; }
+        let g: String = self.db.query_row("SELECT genre FROM tracks WHERE id=?", [t], |r| r.get(0)).ok()?;
+        g.split("; ").next().map(str::to_string).filter(|s| !s.is_empty())
+    }
+    /// Songs Auto DJ may pick next (about `n`, at random): their artist, when last heard, and how much they're wanted
+    /// (loved and highly rated more, often skipped less).
+    pub fn dj_candidates(&self, from: DjFrom, n: usize) -> Vec<Cand> {
+        let cond = match from {
+            DjFrom::Library => {
+                // ids are dense: a random sample of them, without reading the whole table
+                if self.n_tracks == 0 { return Vec::new(); }
+                let mut x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1;
+                let ids: Vec<String> = (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % self.n_tracks).to_string() }).collect();
+                format!("t.id IN ({})", ids.join(","))
+            }
+            DjFrom::Similar(seed) => {
+                // the same artist, or a genre in common
+                let (na, gn): (String, String) = self.db.query_row("SELECT na, coalesce(gn, '') FROM tracks WHERE id=?", [seed], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or_default();
+                let mut c: Vec<String> = Vec::new();
+                if !na.is_empty() && na != "unknownartist" { c.push(format!("t.na = '{na}'")); }
+                for g in gn.split('|').filter(|g| !g.is_empty()) { c.push(format!("instr('|' || t.gn || '|', '|{g}|')")); }
+                if c.is_empty() { return self.dj_candidates(DjFrom::Library, n); }
+                format!("({}) AND t.id != {seed}", c.join(" OR "))
+            }
+            DjFrom::Genre(g) => { let g = norm(g); if g.is_empty() || !self.v10 { return Vec::new(); } format!("instr('|' || t.gn || '|', '|{g}|')") }
+            DjFrom::Search(q) => { let q = Query::parse(q); if q.is_empty() { return Vec::new(); } self.track_cond(&q) }
+        };
+        let order = if matches!(from, DjFrom::Library) { "" } else { "ORDER BY random()" };
+        let sql = format!("SELECT t.id, t.na, coalesce(u.rating, 0), coalesce(u.loved, 0), coalesce(u.plays, 0), coalesce(u.skips, 0), coalesce(u.last_played, 0)
+            FROM tracks t JOIN albums al ON al.id = t.album LEFT JOIN user_tracks u ON u.track = t.id WHERE {cond} {order} LIMIT {n}");
+        self.db.prepare(&sql).and_then(|mut st| st.query_map([], |r| {
+            let (rating, loved, plays, skips): (i64, i64, i64, i64) = (r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
+            let weight = (1.0 + rating as f64 * 0.6 + loved as f64 * 1.5) / (1.0 + skips as f64 / (plays as f64 + 1.0));
+            Ok(Cand { id: r.get::<_, i64>(0)? as u64, artist: r.get(1)?, weight, last: r.get(6)? })
+        })?.collect()).unwrap_or_default()
+    }
+    /// A genre's tracks (only those tagged with it), album by album in the genre's order.
+    pub fn genre_tracks(&self, g: u64) -> Vec<u64> {
+        if !self.v10 { return Vec::new(); }
+        self.db.prepare_cached("SELECT t.id FROM genre_albums ga JOIN tracks t ON t.album = ga.album JOIN genres g ON g.id = ga.genre
+                WHERE ga.genre = ?1 AND instr('|' || t.gn || '|', '|' || g.nn || '|') ORDER BY ga.pos, t.pos")
+            .and_then(|mut st| st.query_map([g], |r| r.get::<_, i64>(0).map(|v| v as u64))?.collect()).unwrap_or_default()
+    }
+    /// A track listened to: `whole` (past half of it, or four minutes) counts a play and when it was, else a skip.
+    pub fn played(&self, track: u64, whole: bool) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let _ = self.db.execute("INSERT OR IGNORE INTO user_tracks(track) VALUES(?1)", [track]);
+        let _ = if whole { self.db.execute("UPDATE user_tracks SET plays = coalesce(plays, 0) + 1, last_played = ?2 WHERE track = ?1", params![track, now]) }
+            else { self.db.execute("UPDATE user_tracks SET skips = coalesce(skips, 0) + 1 WHERE track = ?1", [track]) };
+    }
+    /// A smart list's tracks (at most `max`), in its order.
+    pub fn smart(&self, k: Smart, max: u64) -> Vec<u64> {
+        let u = "LEFT JOIN user_tracks u ON u.track = t.id";
+        let q = match k {
+            // the 50 newest albums' tracks, album by album
+            Smart::RecentlyAdded => format!("SELECT t.id FROM tracks t JOIN (SELECT id, added FROM albums ORDER BY added DESC, id LIMIT 50) al ON al.id = t.album ORDER BY al.added DESC, al.id, t.pos LIMIT {max}"),
+            Smart::MostPlayed => format!("SELECT t.id FROM tracks t {u} WHERE u.plays > 0 ORDER BY u.plays DESC, u.last_played DESC LIMIT {max}"),
+            Smart::RecentlyPlayed => format!("SELECT t.id FROM tracks t {u} WHERE u.last_played > 0 ORDER BY u.last_played DESC LIMIT {max}"),
+            Smart::NeverPlayed => format!("SELECT t.id FROM tracks t {u} WHERE coalesce(u.plays, 0) = 0 ORDER BY t.id LIMIT {max}"),
+            Smart::Loved => format!("SELECT t.id FROM tracks t {u} WHERE u.loved = 1 ORDER BY t.id LIMIT {max}"),
+            Smart::TopRated => format!("SELECT t.id FROM tracks t {u} WHERE u.rating >= 4 ORDER BY u.rating DESC, t.id LIMIT {max}"),
+            Smart::MissingTags => if self.v10 { format!("SELECT id FROM tracks WHERE tagless != 0 ORDER BY id LIMIT {max}") } else { return Vec::new() },
+            Smart::NoCover => format!("SELECT t.id FROM tracks t JOIN albums al ON al.id = t.album WHERE al.cover < 0 ORDER BY t.id LIMIT {max}"),
+            // the same title by the same artist, lengths within two seconds: every copy, side by side
+            Smart::Duplicates => format!("SELECT t.id FROM tracks t JOIN (SELECT nt, na FROM tracks WHERE nt != '' GROUP BY nt, na HAVING count(*) > 1 AND max(secs) - min(secs) < 2) d
+                ON d.nt = t.nt AND d.na = t.na ORDER BY t.na, t.nt, t.id LIMIT {max}"),
+        };
+        self.db.prepare(&q).and_then(|mut st| st.query_map([], |r| r.get::<_, i64>(0).map(|v| v as u64))?.collect()).unwrap_or_default()
+    }
+    /// Files the last scan couldn't read: (path, why).
+    pub fn problems(&self) -> Vec<(String, String)> {
+        self.db.prepare("SELECT path, why FROM problems ORDER BY path").and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).unwrap_or_default()
+    }
+    /// The tracks a typed search finds (for a saved search: a smart playlist), in the Tracks tab's order.
+    pub fn query_tracks(&self, raw: &str, max: u64) -> Vec<u64> {
+        let q = Query::parse(raw);
+        if q.is_empty() { return Vec::new(); }
+        let tc = self.track_cond(&q);
+        self.db.prepare(&format!("SELECT t.id FROM tracks t JOIN albums al ON al.id = t.album WHERE {tc} ORDER BY t.id LIMIT {max}"))
+            .and_then(|mut st| st.query_map([], |r| r.get::<_, i64>(0).map(|v| v as u64))?.collect()).unwrap_or_default()
     }
     pub fn set_user(&self, track: u64, loved: bool, rating: u8) {
         let _ = self.db.execute("INSERT INTO user_tracks(track, loved, rating) VALUES(?1, ?2, ?3) ON CONFLICT(track) DO UPDATE SET loved=?2, rating=?3", params![track, loved as i64, rating as i64]);
