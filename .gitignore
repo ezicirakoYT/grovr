@@ -1,0 +1,13 @@
+# build output
+/target/
+
+# backups and caches
+*.bak*
+__pycache__/
+
+# your own music library's data, from the early mockup (the app no longer reads these)
+/assets/covers.bin
+/assets/albums.txt
+/assets/tracks.txt
+/assets/now.txt
+/tools/data.json

@@ -1,0 +1,4 @@
+# The C runtime goes into the exe (no Visual C++ Redistributable needed on the PC it runs on), so Grovr.exe can be
+# shared on its own.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
