@@ -2666,7 +2666,13 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 redraw(hwnd, full);
                 return LRESULT(0);
             }
-            WM_DESTROY => { with_app(|a| { a.tick(); a.save_session(); }); PostQuitMessage(0); return LRESULT(0); }
+            WM_DESTROY => { drag::unregister(hwnd); with_app(|a| { a.tick(); a.save_session(); }); PostQuitMessage(0); return LRESULT(0); }
+            drag::WM_DROPPED => {
+                let paths = drag::take_dropped();
+                if std::env::var("RT_DROPTEST").is_ok() { eprintln!("dropped: {paths:?}"); }
+                if !paths.is_empty() { with_app(|a| { a.open_paths(paths); let _ = a.render(); }); repaint(hwnd); }
+                return LRESULT(0);
+            }
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wp, lp)
@@ -2711,7 +2717,7 @@ fn main() -> Result<()> {
         let (sx, sy) = ((GetSystemMetrics(SM_CXSCREEN) - ww) / 2, (GetSystemMetrics(SM_CYSCREEN) - wh) / 2);
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("Grovr"), WS_OVERLAPPEDWINDOW, sx, sy, ww, wh, HWND::default(), HMENU::default(), inst, None)?;
         open::mark(hwnd, &lib_dir);
-        windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+        drag::register(hwnd); // files dropped on the window, and drag pictures drawn over it
         let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
         let round = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);

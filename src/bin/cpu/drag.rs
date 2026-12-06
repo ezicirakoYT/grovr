@@ -3,10 +3,15 @@
 //! (the same data Explorer gives when its own files are dragged); the picture that follows the pointer is Grovr's
 //! own, the way the players of the mid-2000s did it: the cover (a fanned stack for several albums), a count, the
 //! names — translucent, with a soft shadow — and Windows' "Copy to …" line under it.
+//! The window is an OLE drop target that hands the drag to the shell's drop-target helper, so that picture shows over
+//! Grovr's own window too (the old WM_DROPFILES way showed it only once the pointer left); files dropped from
+//! elsewhere open as before.
 use crate::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK};
+use windows::Win32::System::Ole::{IDropTarget, IDropTarget_Impl, RegisterDragDrop, RevokeDragDrop, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_NONE};
+use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::UI::Shell::IDropTargetHelper;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper2, DSH_ALLOWDROPDESCRIPTIONTEXT, SHDRAGIMAGE};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -51,20 +56,96 @@ pub unsafe fn files(hwnd: HWND, paths: &[PathBuf], img: Option<Image>) {
     DRAGGING.store(false, Relaxed);
 }
 
-/// Testing (RT_DRAGTEST=<file>;<file>..): the file list the drag data carries, as a drop target would read it.
-pub unsafe fn test(paths: &[PathBuf]) -> Vec<String> {
+fn hdrop_format() -> windows::Win32::System::Com::FORMATETC {
     use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    FORMATETC { cfFormat: 15 /* CF_HDROP */, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
+}
+/// The files a drag carries (None: it carries no files).
+unsafe fn dropped_files(d: &IDataObject) -> Option<Vec<PathBuf>> {
     use windows::Win32::System::Ole::ReleaseStgMedium;
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
-    let Some(d) = data(paths) else { return Vec::new() };
-    let fe = FORMATETC { cfFormat: 15 /* CF_HDROP */, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-    let Ok(mut m) = d.GetData(&fe) else { return vec!["(no CF_HDROP)".into()] };
+    let mut m = d.GetData(&hdrop_format()).ok()?;
     let h = HDROP(m.u.hGlobal.0);
     let n = DragQueryFileW(h, u32::MAX, None);
-    let v = (0..n).map(|i| { let mut b = vec![0u16; DragQueryFileW(h, i, None) as usize + 1]; DragQueryFileW(h, i, Some(&mut b)); String::from_utf16_lossy(&b[..b.len() - 1]) }).collect();
+    let v = (0..n).map(|i| { let mut b = vec![0u16; DragQueryFileW(h, i, None) as usize + 1]; DragQueryFileW(h, i, Some(&mut b)); PathBuf::from(String::from_utf16_lossy(&b[..b.len() - 1])) }).collect();
     ReleaseStgMedium(&mut m);
-    v
+    Some(v)
 }
+
+/// Testing (RT_DRAGTEST=<file>;<file>..): the file list the drag data carries, as a drop target would read it.
+pub unsafe fn test(paths: &[PathBuf]) -> Vec<String> {
+    let Some(d) = data(paths) else { return Vec::new() };
+    match dropped_files(&d) { Some(v) => v.iter().map(|p| p.to_string_lossy().into_owned()).collect(), None => vec!["(no CF_HDROP)".into()] }
+}
+
+/// Posted to the window when files were dropped on it from elsewhere (they wait in DROPPED).
+pub const WM_DROPPED: u32 = 0x8000 + 12;
+thread_local! { static DROPPED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) }; }
+/// What was dropped, taken (the window opens it).
+pub fn take_dropped() -> Vec<PathBuf> { DROPPED.with(|d| std::mem::take(&mut *d.borrow_mut())) }
+
+/// The window as a drop target: the shell's helper draws a drag's picture over it (ours, or Explorer's for its own
+/// files); files from elsewhere are taken, our own drag dropped back on the window is ignored.
+#[windows::core::implement(IDropTarget)]
+struct Target { hwnd: HWND, helper: Option<IDropTargetHelper>, effect: std::cell::Cell<DROPEFFECT> }
+
+impl IDropTarget_Impl for Target_Impl {
+    fn DragEnter(&self, d: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, eff: *mut DROPEFFECT) -> windows::core::Result<()> {
+        let files = active() || d.is_some_and(|d| unsafe { d.QueryGetData(&hdrop_format()) }.is_ok());
+        let e = if files { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+        self.effect.set(e);
+        unsafe {
+            if !eff.is_null() { *eff = e; }
+            if let (Some(h), Some(d)) = (&self.helper, d) { let _ = h.DragEnter(self.hwnd, d, &POINT { x: pt.x, y: pt.y }, e); }
+        }
+        Ok(())
+    }
+    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, eff: *mut DROPEFFECT) -> windows::core::Result<()> {
+        let e = self.effect.get();
+        unsafe {
+            if !eff.is_null() { *eff = e; }
+            if let Some(h) = &self.helper { let _ = h.DragOver(&POINT { x: pt.x, y: pt.y }, e); }
+        }
+        Ok(())
+    }
+    fn DragLeave(&self) -> windows::core::Result<()> {
+        if let Some(h) = &self.helper { unsafe { let _ = h.DragLeave(); } }
+        Ok(())
+    }
+    fn Drop(&self, d: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, eff: *mut DROPEFFECT) -> windows::core::Result<()> {
+        let e = self.effect.get();
+        unsafe {
+            if let (Some(h), Some(d)) = (&self.helper, d) { let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, e); }
+            if !eff.is_null() { *eff = e; }
+            // our own files dropped back: nothing; files from elsewhere open once the drag is over (posted)
+            if !active() {
+                if let Some(paths) = d.and_then(|d| dropped_files(d)).filter(|p| !p.is_empty()) {
+                    DROPPED.with(|q| q.borrow_mut().extend(paths));
+                    let _ = PostMessageW(self.hwnd, WM_DROPPED, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Makes the window a drop target (the old file drop when that's refused).
+pub unsafe fn register(hwnd: HWND) {
+    let helper = CoCreateInstance::<_, IDropTargetHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok();
+    let t: IDropTarget = Target { hwnd, helper, effect: std::cell::Cell::new(DROPEFFECT_NONE) }.into();
+    if RegisterDragDrop(hwnd, &t).is_err() { windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true); return; }
+    // testing: RT_DROPTEST=<file>;<file>.. is dropped on the window as if from Explorer
+    if let Ok(v) = std::env::var("RT_DROPTEST") {
+        let paths: Vec<PathBuf> = v.split(';').map(PathBuf::from).collect();
+        if let Some(d) = data(&paths) {
+            let (mut e, pt) = (DROPEFFECT_COPY, POINTL { x: 400, y: 300 });
+            let r1 = t.DragEnter(&d, MODIFIERKEYS_FLAGS(0), pt, &mut e);
+            let r2 = t.Drop(&d, MODIFIERKEYS_FLAGS(0), pt, &mut e);
+            eprintln!("droptest: enter {:?} drop {:?} effect {}", r1.is_ok(), r2.is_ok(), e.0);
+        }
+    }
+}
+pub unsafe fn unregister(hwnd: HWND) { let _ = RevokeDragDrop(hwnd); }
 
 impl App {
     /// A press on something that can be dragged out: remembered until the pointer has moved far enough.
