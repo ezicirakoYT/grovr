@@ -1272,7 +1272,7 @@ impl App {
     fn period_px(&self) -> i64 { (((FACET_PERIOD * self.s) / 2.0).round() as i64 * 2).max(2) }
     /// How far the page's content is scrolled, in device pixels: the background moves with it.
     fn bg_offset(&self) -> i64 {
-        let p = self.pos[if self.tab == 1 { Region::Detail as usize } else { Region::Main as usize }] / FX;
+        let p = self.pos[if self.tab == 1 || self.tab == GENRES { Region::Detail as usize } else { Region::Main as usize }] / FX;
         (p % self.period_px() as Fx) as i64
     }
     unsafe fn draw_background(&mut self, width: f32) {
@@ -1473,7 +1473,7 @@ impl App {
         prof.push(("background", tk.elapsed().as_secs_f32() * 1000.0)); tk = Instant::now();
         self.draw_page();
         self.overlay();
-        self.drawn = (self.tab != 1 && !self.menu && self.prefs.bg != 2).then_some((self.tab, self.content_w(), self.s, self.pos[0], self.pos[1]));
+        self.drawn = (self.tab != 1 && self.tab != GENRES && !self.menu && self.prefs.bg != 2).then_some((self.tab, self.content_w(), self.s, self.pos[0], self.pos[1]));
         prof.push(("page", tk.elapsed().as_secs_f32() * 1000.0)); tk = Instant::now();
         let mut texts: Vec<Text> = Vec::new();
         if self.pane.is_some() { self.draw_side(&mut texts); self.flush(&mut texts); self.draw_scrollbars(true); }
@@ -1575,7 +1575,7 @@ impl App {
             }
         }
         self.overlay();
-        self.drawn = (self.tab != 1 && !self.menu).then_some((self.tab, cw, s, self.pos[0], self.pos[1]));
+        self.drawn = (self.tab != 1 && self.tab != GENRES && !self.menu).then_some((self.tab, cw, s, self.pos[0], self.pos[1]));
         self.forget(true);
         self.scroll_ms = t0.elapsed().as_secs_f32() * 1000.0;
         if std::env::var("RT_PERF").is_ok() { eprintln!("scroll {:.1} ms", self.scroll_ms); }
@@ -2928,7 +2928,7 @@ fn main() -> Result<()> {
             if let Ok(f) = std::env::var("RT_SHOT") { let _ = std::fs::write(&f, app.canvas.bytes()); println!("  frame {}x{} -> {f}", app.canvas.w, app.canvas.h); }
             let t = Instant::now(); for _ in 0..n { app.render_bar(); } let bar = t.elapsed().as_secs_f32() * 1000.0 / n as f32;
             let (mut scroll, mut idle) = (0.0f32, 0.0f32);
-            let r = if app.tab == 1 { Region::Detail } else { Region::Main };
+            let r = if app.tab == 1 || app.tab == GENRES { Region::Detail } else { Region::Main };
             {
                 let (s, h) = (app.s, app.h);
                 let _ = app.render();
