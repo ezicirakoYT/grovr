@@ -193,6 +193,9 @@ impl App {
             self.button(texts, rx - bw, y + 2.0, "Choose picture…", Some(Click::ChooseBg));
             y += 40.0;
         }
+        section(texts, &mut y, "Sharing");
+        let hh = label(texts, y, "Show what's playing in Discord", "Covers are found through Apple's iTunes search");
+        self.toggle(rx - 34.0, y + hh / 2.0 - 9.0, self.prefs.discord, 3); y += hh;
         y
     }
     /// How far a running scan has come (None: no scan running).

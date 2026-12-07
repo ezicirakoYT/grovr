@@ -34,6 +34,7 @@ mod searchbox;
 mod watch;
 mod tagw;
 mod tagedit;
+mod discord;
 use library::Library;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -711,7 +712,7 @@ enum Act { Play, PlayNext, Queue, Album, Artist, Folder, AddTo, Unlist, Rename, 
 enum Dj { Similar, Library, Genre(String), Search(String) }
 
 /// bg: 0 the faceted texture, 1 plain, 2 a picture (bg_path); folders: the music folders the library is scanned from
-struct Prefs { gapless: bool, replay: usize, device: Option<String>, exclusive: bool, bg: u8, bg_path: String, folders: Vec<String> }
+struct Prefs { gapless: bool, replay: usize, device: Option<String>, exclusive: bool, bg: u8, bg_path: String, folders: Vec<String>, discord: bool }
 
 /// What's playing next. A list (an album, an artist), or the whole library shuffled — that one is a seeded
 /// permutation computed on demand, so shuffling 10M tracks costs no memory.
@@ -874,6 +875,7 @@ struct App {
     stats: Option<Vec<u16>>, // RT_STATS=1 shows memory / CPU / frame times in the top bar (for measuring)
     cpu_last: (u64, Instant),
     pl: playlists::PlState, // the Playlists tab
+    discord: discord::Presence, discord_sent: Option<Option<(u64, i64)>>, // Discord's status, and what it was last told (track, start ms)
 }
 
 fn thousands<T: std::fmt::Display>(n: T) -> String {
@@ -929,12 +931,13 @@ impl App {
             queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, pending_open: Vec::new(), scan_again: false, out_drag: None, card_art: None, win_title: u64::MAX,
             tick_ms: 250, lyr: LyrAnim::default(), artist_style: match env("RT_ARTIST").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, top_style: match env("RT_TOPBAR").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, tab_style: match env("RT_TABS").as_deref() { Some("b") => 1, Some("c") => 2, Some("d") => 3, _ => 0 }, bar_style: match env("RT_PLAYBAR").as_deref() { Some("a") => 0, Some("c") => 2, _ => 1 }, wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
             au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
-            eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new() },
+            eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false },
             rng: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)) | 1,
             lyrics: None, lyric_line: None,
             hits: Vec::new(), page_hits: Vec::new(), paging: false, full_gen: 0, scroll_ms: 0.0, tab_x: Vec::new(), head_w: (0.0, 0.0, 0.0, 0.0), hot: Hot::None, tracking: false, live: false, drag: None,
             full_ms: 0.0, prof: Vec::new(), bar_ms: 0.0, stats: env("RT_STATS").map(|_| Vec::new()), cpu_last: (cpu_time(), Instant::now()),
             pl: playlists::PlState::new(),
+            discord: discord::Presence::default(), discord_sent: None,
         };
         if let Some(q) = env("RT_QUERY") {
             app.query = w16(&q); app.caret = app.query.len();
@@ -1461,6 +1464,7 @@ impl App {
     unsafe fn render(&mut self) -> Result<()> {
         if IsIconic(self.hwnd).as_bool() { return Ok(()); } // nothing to show while minimized
         self.sync_audio();
+        self.presence_sync();
         let t0 = Instant::now();
         self.frame = self.frame.wrapping_add(1);
         self.sprite_gen = self.sprite_gen.wrapping_add(1);
@@ -1952,6 +1956,24 @@ impl App {
         if was.as_ref().map(|w| w.4) != Some(now.4) { self.au.send(audio::Cmd::Gapless(now.4)); }
         if was.as_ref().map(|w| (w.5.clone(), w.6)) != Some((now.5.clone(), now.6)) { self.au.set_output(now.5.clone(), now.6); }
     }
+    /// Discord's status follows what plays: the track and where it is while playing, nothing while paused or stopped
+    /// or when it's turned off. Told only when that changes (a seek moves the start by more than a moment).
+    fn presence_sync(&mut self) {
+        let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) - (self.pos_s as f64 * 1000.0) as i64;
+        let key = (self.prefs.discord && self.playing).then(|| (self.cur(), start));
+        match (&self.discord_sent, key) {
+            (Some(Some((t0, s0))), Some((t, s))) if *t0 == t && (s - s0).abs() < 2000 => return,
+            (Some(None), None) => return,
+            _ => {}
+        }
+        self.discord_sent = Some(key);
+        let now = key.map(|(t, s)| {
+            let tr = self.lib.track(t);
+            let al = self.lib.album(tr.album);
+            discord::Now { title: tr.title.clone(), artist: tr.artist.clone(), album: al.title.clone(), album_artist: al.artist.clone(), start_ms: s, end_ms: s + (tr.secs as f64 * 1000.0) as i64 }
+        });
+        self.discord.set(now);
+    }
     /// What a launch picks up again: settings, volume, the equalizer, repeat/shuffle, the tab, the queue and where in it.
     fn save_session(&self) {
         let q = match &self.queue { Queue::List(v) => format!("L{}", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")), Queue::All { n, seed } => format!("A{n},{seed}") };
@@ -1960,7 +1982,7 @@ impl App {
         self.lib.save_state(&[
             ("vol", self.vol.to_string()), ("muted", (self.muted as u8).to_string()), ("eq", eq), ("eq_on", (self.eq_on as u8).to_string()),
             ("gapless", (p.gapless as u8).to_string()), ("replay", p.replay.to_string()), ("device", p.device.clone().unwrap_or_default()),
-            ("exclusive", (p.exclusive as u8).to_string()), ("bg", p.bg.to_string()), ("bg_path", p.bg_path.clone()), ("folders", p.folders.join("\n")),
+            ("exclusive", (p.exclusive as u8).to_string()), ("bg", p.bg.to_string()), ("bg_path", p.bg_path.clone()), ("folders", p.folders.join("\n")), ("discord", (p.discord as u8).to_string()),
             ("repeat", self.repeat.to_string()), ("shuffle", (self.shuffle as u8).to_string()), ("tab", self.tab.to_string()),
             ("autodj", (self.autodj as u8).to_string()), ("dj", match &self.dj { Dj::Similar => "similar".to_string(), Dj::Library => "library".into(), Dj::Genre(g) => format!("genre:{g}"), Dj::Search(q) => format!("search:{q}") }),
             ("queue", q), ("qi", self.qi.to_string()), ("pos", self.pos_s.to_string()),
@@ -1980,6 +2002,7 @@ impl App {
         if let Some(v) = num("replay") { self.prefs.replay = (v as usize).min(REPLAY.len() - 1); }
         self.prefs.device = get("device").filter(|d| !d.is_empty());
         self.prefs.exclusive = flag("exclusive", false);
+        self.prefs.discord = flag("discord", false);
         self.prefs.bg = num("bg").map_or(if flag("texture", true) { 0 } else { 1 }, |v| (v as u8).min(2));
         self.prefs.bg_path = get("bg_path").unwrap_or_default();
         self.prefs.folders = get("folders").map(|v| v.split('\n').filter(|x| !x.is_empty()).map(String::from).collect()).unwrap_or_default();
@@ -2086,7 +2109,7 @@ impl App {
                 self.play_list(ids, 0);
             }
             Click::SideClose => self.pane = None,
-            Click::Toggle(k) => { let p = &mut self.prefs; match k { 0 => p.gapless ^= true, 2 => p.exclusive ^= true, _ => {} } }
+            Click::Toggle(k) => { let p = &mut self.prefs; match k { 0 => p.gapless ^= true, 2 => p.exclusive ^= true, 3 => p.discord ^= true, _ => {} } self.presence_sync(); }
             Click::Pick(k) => { if k == 0 { self.prefs.replay = (self.prefs.replay + 1) % REPLAY.len() } else {
                 // the next device in the list, then back to the system default
                 let ids: Vec<String> = self.au.sh.devices.lock().unwrap().iter().map(|d| d.0.clone()).collect();
@@ -2698,6 +2721,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                             let ms = ((1000.0 * a.cur_secs().max(1.0) / ((r - l) * a.s).max(1.0)) as u32).clamp(16, 250);
                             if ms != a.tick_ms { a.tick_ms = ms; let _ = SetTimer(hwnd, 2, ms, None); }
                             let changed = a.tick();
+                            a.presence_sync();
                             let lyr = a.pane == Some(Pane::Lyrics) && a.lyric_index() != a.lyric_line;
                             if changed || lyr { let _ = a.render(); None } else { a.render_bar(); Some(a.bar_rect()) }
                         });
@@ -2925,6 +2949,15 @@ fn main() -> Result<()> {
             // RT_SEL=<row>,<row>.. chooses Tracks-page rows; RT_CTX=x,y right-clicks there (DIPs) — for looking at both
             if let Ok(v) = std::env::var("RT_SEL") { for r in v.split(',').filter_map(|x| x.parse::<u64>().ok()) { if let Some(&t) = app.lib.ids(library::List::Tracks, r, r + 1).first() { app.selected.insert(t); } } let _ = app.render(); }
             if let Some((x, y)) = std::env::var("RT_CTX").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))) { app.open_ctx(x, y); app.hot = Hot::Ctx(1); let _ = app.render(); }
+            // RT_SETBODY=<scroll DIPs>: the settings window's contents drawn over the frame instead (its own window isn't captured)
+            if let Some(sc) = std::env::var("RT_SETBODY").ok().and_then(|v| v.parse::<f32>().ok()) {
+                let (w, h) = (app.canvas.w as f32, app.canvas.h as f32);
+                if let Some(r) = ts::Rect::from_ltrb(0.0, 0.0, w, h) { app.pm().fill_rect(r, &paint(PAGE, false), ts::Transform::identity(), None); }
+                let mut t = Vec::new();
+                let (lx, rx) = (28.0, app.w - 28.0);
+                app.settings_body(&mut t, lx, rx, 8.0 - sc);
+                app.flush(&mut t);
+            }
             if let Ok(f) = std::env::var("RT_SHOT") { let _ = std::fs::write(&f, app.canvas.bytes()); println!("  frame {}x{} -> {f}", app.canvas.w, app.canvas.h); }
             let t = Instant::now(); for _ in 0..n { app.render_bar(); } let bar = t.elapsed().as_secs_f32() * 1000.0 / n as f32;
             let (mut scroll, mut idle) = (0.0f32, 0.0f32);
