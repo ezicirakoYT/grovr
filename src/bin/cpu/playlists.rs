@@ -579,14 +579,14 @@ impl App {
         let ai = m.items.iter().position(|i| i.1 == Act::AddTo)?;
         let ry = rows.iter().find(|r| r.0 == ai)?.1;
         let n = self.pl_targets().len();
-        let fit = (((self.h - TOP - 12.0 - 12.0 - ITEM_H - 7.0) / ITEM_H).floor().max(0.0)) as usize;
+        let fit = (((self.h - BAR - Self::CTX_SHADOW - TOP - 12.0 - 12.0 - ITEM_H - 7.0) / ITEM_H).floor().max(0.0)) as usize;
         let n = n.min(fit);
         let mut v = vec![(0usize, 6.0f32)];
         for j in 0..n { v.push((j + 1, 6.0 + ITEM_H + 7.0 + j as f32 * ITEM_H)); }
         let hh = 6.0 + ITEM_H + if n > 0 { 7.0 + n as f32 * ITEM_H } else { 0.0 } + 6.0;
         let sw = self.sub_w();
         let x = if mx + CTX_W - 2.0 + sw <= self.w - 6.0 { mx + CTX_W - 2.0 } else { (mx - sw + 2.0).max(6.0) };
-        let y = (my + ry - 6.0).min(self.h - 6.0 - hh).max(TOP);
+        let y = (my + ry - 6.0).min(self.h - BAR - Self::CTX_SHADOW - hh).max(TOP);
         Some((x, y, v, hh))
     }
     /// The playlists tracks can be added to (the user's own and imports).

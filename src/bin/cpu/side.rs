@@ -214,6 +214,8 @@ impl App {
 
     // ---------- the right-click menu
 
+    /// How far below a menu its shadow reaches.
+    pub(crate) const CTX_SHADOW: f32 = 16.0;
     fn ctx_rows(&self) -> Option<(f32, f32, Vec<(usize, f32)>, f32)> {
         let m = self.ctx.as_ref()?;
         let mut rows = Vec::new();
@@ -225,7 +227,10 @@ impl App {
         }
         let hh = y + 6.0;
         let x = m.x.min(self.w - CTX_W - 6.0);
-        let y0 = if m.y + hh > self.h - 6.0 { (m.y - hh).max(TOP) } else { m.y };
+        // above the play bar, its shadow too (the bar redraws itself while music plays and would paint over it):
+        // a menu that would reach it opens upward from where it was asked for
+        let lim = self.h - BAR - Self::CTX_SHADOW;
+        let y0 = if m.y + hh > lim { (m.y.min(lim) - hh).max(TOP) } else { m.y };
         Some((x, y0, rows, hh))
     }
     pub(crate) fn ctx_item_at(&self, x: f32, y: f32) -> Option<usize> {

@@ -1830,7 +1830,7 @@ impl App {
         let cur = match &self.dj { Dj::Similar => 0, Dj::Library => 1, Dj::Genre(_) => 2, Dj::Search(_) => 3 };
         let items: Vec<(&'static str, Act)> = items.into_iter().map(|(l, k)| (&*Box::leak(format!("{}{l}", if k == cur && self.autodj { "\u{2713}  " } else { "     " }).into_boxed_str()), Act::Dj(k))).collect();
         self.dj_choices = (g, if q.is_empty() { None } else { Some(q) });
-        self.ctx = Some(CtxMenu { x, y: y - 8.0 - items.len() as f32 * 32.0 - 12.0, items, tracks: Vec::new(), album: 0, whole: true });
+        self.ctx = Some(CtxMenu { x, y, items, tracks: Vec::new(), album: 0, whole: true });
         true
     }
     /// The queue index after `i`: the same one with repeat-one, the first again with repeat-all, else none at the end.
