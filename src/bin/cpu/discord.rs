@@ -95,13 +95,17 @@ fn frame(f: &mut File, op: u32, json: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The SET_ACTIVITY command: "Listening" (Discord's progress bar comes with it), the title over the artist, the
-/// album on the cover's tooltip. None clears the status.
+/// The SET_ACTIVITY command: "Listening" (Discord's progress bar comes with it), "title - artist" over the artist,
+/// the album on the cover's tooltip. The short line under the user's name (member list, DMs) shows the top line
+/// (status_display_type 2) instead of the app's name: Discord lets an app pick only which of its lines goes there,
+/// so the top line carries the artist too. None clears the status.
 fn command(now: Option<&Now>, cover: Option<&str>, nonce: u64) -> String {
     let pid = std::process::id();
     let Some(n) = now else { return format!(r#"{{"cmd":"SET_ACTIVITY","args":{{"pid":{pid}}},"nonce":"{nonce}"}}"#) };
-    let artist = if n.artist.trim().is_empty() { "Unknown artist" } else { &n.artist };
-    let mut a = format!(r#""type":2,"details":{},"state":{}"#, text(&n.title), text(artist));
+    let known = !n.artist.trim().is_empty();
+    let artist = if known { n.artist.trim() } else { "Unknown artist" };
+    let top = if known { format!("{} - {artist}", n.title.trim()) } else { n.title.clone() };
+    let mut a = format!(r#""type":2,"status_display_type":2,"details":{},"state":{}"#, text(&top), text(artist));
     a += &if n.end_ms > n.start_ms { format!(r#","timestamps":{{"start":{},"end":{}}}"#, n.start_ms, n.end_ms) } else { format!(r#","timestamps":{{"start":{}}}"#, n.start_ms) };
     if let Some(url) = cover {
         a += &format!(r#","assets":{{"large_image":{}"#, json_str(url));
@@ -221,7 +225,9 @@ mod tests {
     fn commands() {
         let n = Now { title: "A".into(), artist: "Ann \"Q\"".into(), album: "Best".into(), album_artist: String::new(), start_ms: 1000, end_ms: 5000 };
         let c = command(Some(&n), Some("https://x/y.jpg"), 3);
-        assert!(c.contains(r#""type":2,"details":"A⠀","state":"Ann \"Q\"""#), "{c}");
+        assert!(c.contains(r#""type":2,"status_display_type":2,"details":"A - Ann \"Q\"","state":"Ann \"Q\"""#), "{c}");
+        let solo = Now { artist: String::new(), ..n.clone() };
+        assert!(command(Some(&solo), None, 5).contains(r#""details":"A⠀","state":"Unknown artist""#));
         assert!(c.contains(r#""timestamps":{"start":1000,"end":5000}"#));
         assert!(c.contains(r#""assets":{"large_image":"https://x/y.jpg","large_text":"Best"}"#));
         assert!(command(None, None, 4).ends_with(&format!(r#""args":{{"pid":{}}},"nonce":"4"}}"#, std::process::id())));
