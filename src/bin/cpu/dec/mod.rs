@@ -44,6 +44,8 @@ pub mod shorten;
 pub mod aiff;
 pub mod wav64;
 pub mod tta;
+pub mod psf;
+pub mod gsf;
 
 /// Tags, length and embedded art of a file, for the library scan. Absent values stay empty / 0 / None.
 #[derive(Default, Clone, Debug)]
@@ -112,6 +114,8 @@ const REGISTRY: &[(&[&str], Open, Probe)] = &[
     (aiff::EXTS, aiff::open, aiff::probe),
     (wav64::EXTS, wav64::open, wav64::probe),
     (tta::EXTS, tta::open, tta::probe),
+    (psf::EXTS, psf::open, psf::probe),
+    (gsf::EXTS, gsf::open, gsf::probe),
 ];
 
 /// The songs-per-file counters: (extensions, how many songs a file holds — 1 when it holds one).

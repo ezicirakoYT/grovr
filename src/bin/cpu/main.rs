@@ -968,7 +968,7 @@ impl App {
         if env("RT_RESCAN").is_some() { app.start_scan(); }
         // libraries scanned before the current rules (album art, _Unsorted, playlists, the new formats; 9: the search's
         // folded accents, search text and lyrics index) rescan once, on their own
-        if !bench && app.lib.version() < 9 && !app.prefs.folders.is_empty() { app.start_scan(); }
+        if !bench && app.lib.version() < scan::VERSION && !app.prefs.folders.is_empty() { app.start_scan(); }
         // files or folders Grovr was opened with (Explorer's "Open with", a double-click on a song)
         if !bench { let args = launch_paths(); if !args.is_empty() { app.open_paths(args); } }
         if env("RT_EXCLUSIVE").is_some() { app.prefs.exclusive = true; app.sync_audio(); }

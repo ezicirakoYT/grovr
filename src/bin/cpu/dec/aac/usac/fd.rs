@@ -6,6 +6,7 @@ use super::super::bits::{Bits, Vlc};
 use super::super::filterbank::Mdct;
 use super::super::tables as aac_t;
 use super::arith;
+use super::lpd::{self, Lpd};
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
@@ -108,6 +109,17 @@ pub struct Chan {
     overlap: Vec<f32>,
     /// the time signal of the frame
     pub out: Vec<f32>,
+    /// the last transform's second half before its window (where an LPD frame takes over), or after an LPD
+    /// frame the overlap it leaves for the next FD frame
+    raw: Vec<f32>,
+    /// the LPD coder's state, once the channel has had an LPD frame
+    pub lpd: Option<Box<Lpd>>,
+    /// the previous frame was LPD
+    pub prev_lpd: bool,
+    /// FAC data of an FD frame after LPD: present, gain index, coefficients
+    fac_on: bool,
+    fac_gain: u32,
+    fac: [i32; 128],
 }
 
 impl Chan {
@@ -116,6 +128,7 @@ impl Chan {
             n, seq: [ONLY_LONG; 2], shape: [false; 2], max_sfb: 0, groups: 1, group_len: [1; 8], windows: 1, swb: &[0], num_swb: 0, tns_max: 0,
             sf: [0; 128], q: vec![0; n], coef: vec![0.0; n], tns: Tns::default(), tns_on: false, noise_level: 0, noise_offset: 0,
             arith: arith::State::default(), seed, overlap: vec![0.0; n], out: vec![0.0; n],
+            raw: vec![0.0; n], lpd: None, prev_lpd: false, fac_on: false, fac_gain: 0, fac: [0; 128],
         }
     }
 
@@ -230,8 +243,13 @@ impl Chan {
             let q = &mut self.q[w * wl..(w + 1) * wl];
             if !arith::spectrum(b, &mut self.arith, reset && w == 0, lg, wl, q) { return Err(Bad); }
         }
-        // fac_data: only after an LPD frame, which this decoder doesn't produce
-        if b.bit() { return Err(Bad); }
+        // fac_data: the transition from a preceding LPD frame
+        self.fac_on = b.bit();
+        if self.fac_on {
+            self.fac_gain = b.get(7);
+            let len = if self.seq[0] == EIGHT_SHORT { self.n / 16 } else { self.n / 8 };
+            lpd::read_fac(b, len, &mut self.fac);
+        }
         if b.left() < -8 { return Err(Bad); }
         self.dequant(noise_filling);
         Ok(())
@@ -323,16 +341,59 @@ impl Chan {
         }
     }
 
-    /// The frame through the IMDCT and the overlap-add into `out`.
+    /// The frame through the IMDCT and the overlap-add into `out`. After an LPD frame the left half is the
+    /// transition (the LPD synthesis up to the folding point, then the FAC or a short overlap), and the start of
+    /// the output still gets the bass postfilter.
     pub fn synth(&mut self, bank: &mut Bank) {
-        bank.synth(&self.coef, self.seq, self.shape, &mut self.overlap, &mut self.out);
+        if !self.prev_lpd || self.lpd.is_none() {
+            bank.synth(&self.coef, self.seq, self.shape, &mut self.overlap, &mut self.raw, &mut self.out);
+            return;
+        }
+        let short = self.seq[0] == EIGHT_SHORT;
+        let lfac = if short { self.n / 16 } else { self.n / 8 };
+        let lpd = self.lpd.as_mut().unwrap();
+        lpd.to_fd(&mut self.raw);
+        let mut facv = [0f32; 256];
+        if self.fac_on { lpd.fd_fac(self.fac_gain, &self.fac, lfac, &mut facv); }
+        let ov = self.raw.clone();
+        bank.synth_after_lpd(&self.coef, self.seq[0], self.shape, &ov, self.fac_on.then_some(&facv[..2 * lfac]), &mut self.overlap, &mut self.raw, &mut self.out);
+        lpd.bpf_after(short, &mut self.out);
+        self.prev_lpd = false;
+    }
+
+    /// An LPD frame (lpd_channel_stream) into `out`: after an FD frame the LPD state starts from that frame's
+    /// overlap, and the output's first half combines the two (ISO's td_frm_dec).
+    pub fn lpd_frame(&mut self, b: &mut Bits, indep: bool, core_rate: u32) -> Result<(), Bad> {
+        let n = self.n;
+        let lpd = self.lpd.get_or_insert_with(|| Box::new(Lpd::new(n, core_rate)));
+        let short = self.seq[0] == EIGHT_SHORT;
+        let after_fd = !self.prev_lpd;
+        if after_fd { lpd.begin(&mut self.raw, short, self.shape[0]); }
+        let f = lpd.read(b, &mut self.arith, indep)?;
+        lpd.decode(&f, &mut self.raw, &mut self.seed, &mut self.out);
+        if after_fd {
+            let lfac = if short { n / 16 } else { n / 8 };
+            let cut = if f.mods[0] == 0 { n / 2 - lfac - 64 } else { n / 2 - lfac };
+            self.out[..cut].fill(0.0);
+            if f.mods[0] == 0 { self.raw[cut..n / 2].fill(0.0); } else { self.raw[cut..].fill(0.0); }
+        }
+        for (o, r) in self.out.iter_mut().zip(self.raw.iter_mut()) { *o += *r; *r = 0.0; }
+        // what an FD frame after LPD continues from: short-window bookkeeping, the last FD frame's shape
+        self.seq = [EIGHT_SHORT, EIGHT_SHORT];
+        self.shape = [self.shape[0]; 2];
+        self.prev_lpd = true;
+        self.overlap.fill(0.0);
+        Ok(())
     }
 
     /// A frame that couldn't be decoded: silence out, and the next frame starts without overlap.
     pub fn silence(&mut self) {
         self.out.fill(0.0);
         self.overlap.fill(0.0);
+        self.raw.fill(0.0);
         self.coef.fill(0.0);
+        self.prev_lpd = false;
+        if let Some(l) = self.lpd.as_mut() { l.reset(); }
     }
 }
 
@@ -350,7 +411,7 @@ fn bessel_i0(x: f64) -> f64 {
 }
 
 /// The rising half (n values) of a KBD window of length 2n.
-fn kbd(n: usize, alpha: f64) -> Vec<f32> {
+pub fn kbd(n: usize, alpha: f64) -> Vec<f32> {
     let alpha2 = 4.0 * (alpha * PI / n as f64).powi(2);
     let temp: Vec<f64> = (0..=n / 2).map(|i| bessel_i0(((i * (n - i)) as f64 * alpha2).sqrt())).collect();
     let mut scale = 0.0;
@@ -380,7 +441,7 @@ impl Bank {
 
     /// One frame: the left half overlaps long only when both this sequence and the previous one are long there
     /// (a "meaningless" long/short transition is taken as short); the right half is short after a start window.
-    pub fn synth(&mut self, coef: &[f32], seq: [u8; 2], shape: [bool; 2], overlap: &mut [f32], out: &mut [f32]) {
+    pub fn synth(&mut self, coef: &[f32], seq: [u8; 2], shape: [bool; 2], overlap: &mut [f32], raw: &mut [f32], out: &mut [f32]) {
         let n = self.n;
         let ls = n / 8;
         let flat = n / 2 - ls / 2;
@@ -421,6 +482,78 @@ impl Bank {
         }
         for i in 0..n { out[i] = overlap[i] + self.frame[i]; }
         overlap[..n].copy_from_slice(&self.frame[n..2 * n]);
+        self.keep_raw(seq[0], raw);
+    }
+
+    /// The second half without the last window's fall (an LPD frame next applies its own).
+    fn keep_raw(&self, seq: u8, raw: &mut [f32]) {
+        let n = self.n;
+        if seq == EIGHT_SHORT {
+            let ls = n / 8;
+            raw[..n].copy_from_slice(&self.frame[n..2 * n]);
+            let at = n / 2 - ls / 2;
+            raw[at..at + ls].copy_from_slice(&self.buf[ls..2 * ls]);
+        } else {
+            raw[..n].copy_from_slice(&self.buf[n..2 * n]);
+        }
+    }
+
+    /// A frame after an LPD frame: its left half starts at the folding point with a slope of 2·lfac (n/8, n/16
+    /// for short windows). With FAC the LPD overlap `ov` ends there, the slope's upper half windows the transform
+    /// and the FAC signal (2·lfac) is added; without, `ov` (a TCX tail) and the transform overlap on the slope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synth_after_lpd(&mut self, coef: &[f32], seq: u8, shape: [bool; 2], ov: &[f32], fac: Option<&[f32]>, overlap: &mut [f32], raw: &mut [f32], out: &mut [f32]) {
+        let n = self.n;
+        let ls = n / 8;
+        let short = seq == EIGHT_SHORT;
+        let lfac = if short { n / 16 } else { n / 8 };
+        let w = lpd::slope(2 * lfac, shape[1]);
+        let flat = n / 2 - lfac;
+        let cur = shape[0] as usize;
+        self.frame.fill(0.0);
+        if short {
+            let sflat = n / 2 - ls / 2;
+            for b in 0..8 {
+                self.short.inverse(&coef[b * ls..(b + 1) * ls], &mut self.buf[..2 * ls]);
+                let at = sflat + b * ls;
+                let fall = &self.ws[cur];
+                if b == 0 {
+                    for i in if fac.is_some() { lfac } else { 0 }..ls { self.frame[at + i] += self.buf[i] * w[i]; }
+                } else {
+                    for i in 0..ls { self.frame[at + i] += self.buf[i] * self.ws[cur][i]; }
+                }
+                for i in 0..ls { self.frame[at + ls + i] += self.buf[ls + i] * fall[ls - 1 - i]; }
+            }
+        } else {
+            self.long.inverse(coef, &mut self.buf);
+            let from = if fac.is_some() { n / 2 } else { flat };
+            for i in from..flat + 2 * lfac { self.frame[i] = self.buf[i] * w[i - flat]; }
+            self.frame[flat + 2 * lfac..n].copy_from_slice(&self.buf[flat + 2 * lfac..n]);
+            let lflat = n / 2 - ls / 2;
+            if seq == LONG_START {
+                let wr = &self.ws[cur];
+                self.frame[n..n + lflat].copy_from_slice(&self.buf[n..n + lflat]);
+                for i in 0..ls { self.frame[n + lflat + i] = self.buf[n + lflat + i] * wr[ls - 1 - i]; }
+            } else {
+                let wr = &self.wl[cur];
+                for i in 0..n { self.frame[n + i] = self.buf[n + i] * wr[n - 1 - i]; }
+            }
+        }
+        match fac {
+            Some(f) => {
+                for i in 0..n / 2 { out[i] = ov[i] + self.frame[i]; }
+                out[n / 2..n].copy_from_slice(&self.frame[n / 2..n]);
+                for i in 0..2 * lfac { out[n / 2 + i] += f[i]; }
+            }
+            None => {
+                for i in 0..n {
+                    let o = if i < flat { ov[i] } else if i < flat + 2 * lfac { ov[i] * w[2 * lfac - 1 - (i - flat)] } else { 0.0 };
+                    out[i] = o + self.frame[i];
+                }
+            }
+        }
+        overlap[..n].copy_from_slice(&self.frame[n..2 * n]);
+        self.keep_raw(seq, raw);
     }
 }
 
@@ -677,6 +810,7 @@ mod tests {
             let x: Vec<f32> = (0..6 * n).map(|i| ((i * 7919 % 1013) as f32 - 506.0) / 300.0).collect();
             let mut overlap = vec![0.0; n];
             let mut out = vec![0.0; n];
+            let mut raw = vec![0.0; n];
             let mut got = Vec::new();
             let w = sine(n);
             for f in 0..5 {
@@ -684,7 +818,7 @@ mod tests {
                 for i in 0..n { z[i] *= w[i]; z[n + i] *= w[n - 1 - i]; }
                 let mut coef = vec![0.0; n];
                 fwd.forward(&z, &mut coef);
-                bank.synth(&coef, [ONLY_LONG, ONLY_LONG], [false, false], &mut overlap, &mut out);
+                bank.synth(&coef, [ONLY_LONG, ONLY_LONG], [false, false], &mut overlap, &mut raw, &mut out);
                 got.extend_from_slice(&out);
             }
             for i in n..4 * n { assert!((got[i] - x[i]).abs() < 1e-3, "n={n} i={i} {} {}", got[i], x[i]); }

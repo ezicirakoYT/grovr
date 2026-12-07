@@ -24,6 +24,9 @@ use crate::library::{norm, norm_v1};
 
 /// Posted to the window when a scan ends: wparam 1 = the new library is ready, 0 = it failed (scan_error.txt says why).
 pub const WM_SCAN: u32 = 0x8000 + 8;
+/// The library format this scanner writes. Raise it when a scan would now read files differently (a new format, a
+/// fix that makes unreadable files play): a library written by an older scanner is rescanned once at launch.
+pub const VERSION: u32 = 11;
 // (plus every format Grovr's own decoders in dec/ play)
 const AUDIO: [&str; 16] = ["flac", "mp3", "m4a", "m4b", "mp4", "aac", "wav", "dsf", "ogg", "oga", "mp2", "mp1", "mpa", "mka", "webm", "mkv"];
 
@@ -91,9 +94,9 @@ fn read(p: &Path, want_art: bool) -> (Meta, Option<Vec<u8>>) {
         let m = Meta { title: i.title, artist: i.artist, album: i.album, aa_exact: !i.album_artist.is_empty(), aa: i.album_artist, year: i.year, genre: i.genre, disc: i.disc, no: i.track, secs: i.secs, ok: true };
         return (m, if want_art { i.art } else { None });
     }
-    let Ok(f) = std::fs::File::open(p) else { return (m, None) };
-    if f.metadata().map(|x| x.len() == 0).unwrap_or(true) { return (m, None); }
-    let mss = MediaSourceStream::new(Box::new(f), Default::default());
+    if std::fs::metadata(p).map(|x| x.len() == 0).unwrap_or(true) { return (m, None); }
+    let Ok(src) = media_source(p, &ext) else { return (m, None) };
+    let mss = MediaSourceStream::new(src, Default::default());
     let mut hint = Hint::new();
     hint.with_extension(&ext);
     let Ok(mut probed) = symphonia::default::get_probe().format(&hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default()) else { return (m, None) };
@@ -128,6 +131,19 @@ fn read(p: &Path, want_art: bool) -> (Meta, Option<Vec<u8>>) {
         if let Some(l) = mp3_cbr_len(p) { m.secs = l; }
         // symphonia drops a whole ID3 tag when one frame puzzles it: read the plain text frames ourselves then
         if m.title.is_empty() && m.artist.is_empty() && m.album.is_empty() { id3_text(p, &mut m); }
+    }
+    // after a blank lead-in, the exact length from walking the frames
+    let lead_in = if matches!(ext.as_str(), "mp3" | "mp2" | "mp1" | "mpa") { mpeg_start(p) } else { 0 };
+    if lead_in > 0 { if let Some(l) = mpeg_walk_secs(p, lead_in) { m.secs = l; } }
+    // an MPEG file whose only tag is an ID3v1 at its end (symphonia reads none; the damaged rips with a blank lead-in
+    // often have just that)
+    if matches!(ext.as_str(), "mp3" | "mp2" | "mp1" | "mpa") && m.title.is_empty() && m.artist.is_empty() && m.album.is_empty() {
+        let mut i = crate::dec::Info::default();
+        if crate::dec::tags::id3v1(p, &mut i) {
+            (m.title, m.artist, m.album) = (i.title, i.artist, i.album);
+            if m.year.is_empty() { m.year = i.year; }
+            if m.no == 0 { m.no = i.track; }
+        }
     }
     m.ok = true;
     (m, art)
@@ -182,29 +198,155 @@ fn id3_text(p: &Path, m: &mut Meta) {
     }
 }
 
-/// An MP3 without a Xing/Info/VBRI header is constant bitrate: its length is the audio's bytes over the first frame's
-/// bitrate (what ffprobe and mutagen report; symphonia's sampled estimate can be far off). None when there is a header.
-fn mp3_cbr_len(p: &Path) -> Option<f64> {
+/// The first MPEG audio frame (after an ID3v2 tag, or past a blank lead-in): its offset, and the bytes from there
+/// (up to 64 KiB).
+fn first_frame(p: &Path) -> Option<(u64, Vec<u8>)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(p).ok()?;
-    let len = f.metadata().ok()?.len();
     let mut b = vec![0u8; 65536];
     let n = f.read(&mut b).ok()?;
     b.truncate(n);
-    let mut start = 0usize;
-    if b.len() > 10 && &b[0..3] == b"ID3" { start = 10 + ((b[6] as usize & 127) << 21 | (b[7] as usize & 127) << 14 | (b[8] as usize & 127) << 7 | (b[9] as usize & 127)); }
+    let start = if b.len() > 10 && &b[0..3] == b"ID3" { 10 + ((b[6] as usize & 127) << 21 | (b[7] as usize & 127) << 14 | (b[8] as usize & 127) << 7 | (b[9] as usize & 127)) } else { mpeg_start(p) as usize };
     if start >= b.len() { f.seek(SeekFrom::Start(start as u64)).ok()?; b = vec![0u8; 65536]; let n = f.read(&mut b).ok()?; b.truncate(n); } else { b.drain(..start); }
     let i = (0..b.len().saturating_sub(4)).find(|&i| b[i] == 0xff && b[i + 1] & 0xe0 == 0xe0 && (b[i + 1] >> 1) & 3 != 0 && b[i + 2] >> 4 != 0 && b[i + 2] >> 4 != 15)?;
-    let (ver, layer, bi) = ((b[i + 1] >> 3) & 3, (b[i + 1] >> 1) & 3, (b[i + 2] >> 4) as usize);
-    let frame = &b[i..(i + 200).min(b.len())];
-    if frame.windows(4).any(|w| w == b"Xing" || w == b"Info" || w == b"VBRI") { return None; }
+    b.drain(..i);
+    Some(((start + i) as u64, b))
+}
+
+/// Whether a frame (its first bytes) is a Xing / Info / VBRI header: the exact length, and LAME's gapless trim.
+fn info_frame(b: &[u8]) -> bool { b[..b.len().min(200)].windows(4).any(|w| w == b"Xing" || w == b"Info" || w == b"VBRI") }
+
+/// Whether an MPEG audio file's first frame is no Xing / Info / VBRI header. Then symphonia's frame count is a guess
+/// from the bitrate (short for a VBR file), and playback must not cut the audio off there: it has no gapless trim
+/// to apply anyway.
+pub(crate) fn mpeg_no_info(p: &Path) -> bool { first_frame(p).map_or(false, |(_, b)| !info_frame(&b)) }
+
+/// An MP3 without a Xing/Info/VBRI header is constant bitrate: its length is the audio's bytes over the first frame's
+/// bitrate (what ffprobe and mutagen report; symphonia's sampled estimate can be far off). None when there is a header.
+fn mp3_cbr_len(p: &Path) -> Option<f64> {
+    let len = std::fs::metadata(p).ok()?.len();
+    let (at, b) = first_frame(p)?;
+    if info_frame(&b) { return None; }
+    let (ver, layer, bi) = ((b[1] >> 3) & 3, (b[1] >> 1) & 3, (b[2] >> 4) as usize);
     const L3_1: [u32; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
     const L3_2: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
     const L2_1: [u32; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
     let kbps = match (ver, layer) { (3, 1) => L3_1[bi], (3, 2) => L2_1[bi], (_, 1) | (_, 2) => L3_2[bi], _ => return None };
     if kbps == 0 { return None; }
-    let audio = len.saturating_sub((start + i) as u64 + 128);
+    let audio = len.saturating_sub(at + 128);
     Some(audio as f64 * 8.0 / (kbps as f64 * 1000.0))
+}
+
+/// The exact length of an MPEG audio stream from byte `at` on: every frame's samples, walking the headers (past junk
+/// between frames, as the decoder resyncs). For the files with a blank lead-in, which are often VBR without a Xing
+/// header (the start that held it is gone), where a length from the first frame's bitrate is far off.
+fn mpeg_walk_secs(p: &Path, at: u64) -> Option<f64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(p).ok()?;
+    f.seek(SeekFrom::Start(at)).ok()?;
+    let mut b = Vec::new();
+    f.take(64 << 20).read_to_end(&mut b).ok()?; // the audio after a blank lead-in: a damaged file's surviving tail
+    let (mut i, mut secs) = (0usize, 0f64);
+    while i + 4 <= b.len() {
+        match mpeg_frame(&b[i..]) {
+            Some((n, _, samples, rate)) if i + n <= b.len() => { secs += samples as f64 / rate as f64; i += n; }
+            _ => match (i + 1..b.len()).find(|&j| b[j] == 0xff && mpeg_chain(&b, j)) { Some(j) => i = j, None => break },
+        }
+    }
+    (secs > 0.0).then_some(secs)
+}
+
+/// An MPEG audio frame header (4 bytes): its length in bytes, what must stay the same from frame to frame (version,
+/// layer, rate), its samples and rate. None for anything that can't be one (free format too: its length isn't in the
+/// header).
+fn mpeg_frame(h: &[u8]) -> Option<(usize, u32, u32, u32)> {
+    if h.len() < 4 || h[0] != 0xff || h[1] & 0xe0 != 0xe0 { return None; }
+    let (ver, layer, bi, ri, pad) = ((h[1] >> 3) & 3, (h[1] >> 1) & 3, (h[2] >> 4) as usize, ((h[2] >> 2) & 3) as usize, ((h[2] >> 1) & 1) as usize);
+    if ver == 1 || layer == 0 || bi == 0 || bi == 15 || ri == 3 { return None; }
+    const KBPS: [[u16; 15]; 5] = [
+        [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448], // MPEG-1 layer I
+        [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],    // MPEG-1 layer II
+        [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],     // MPEG-1 layer III
+        [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],    // MPEG-2 / 2.5 layer I
+        [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],         // MPEG-2 / 2.5 layers II, III
+    ];
+    let v1 = ver == 3;
+    let kbps = KBPS[match (v1, layer) { (true, 3) => 0, (true, 2) => 1, (true, _) => 2, (false, 3) => 3, _ => 4 }][bi] as usize * 1000;
+    let rate = [44100, 48000, 32000][ri] >> match ver { 3 => 0, 2 => 1, _ => 2 };
+    let len = match layer { 3 => (12 * kbps / rate + pad) * 4, 1 if !v1 => 72 * kbps / rate + pad, _ => 144 * kbps / rate + pad };
+    let samples = match layer { 3 => 384, 1 if !v1 => 576, _ => 1152 };
+    Some((len, ((h[1] & 0xfe) as u32) << 8 | (h[2] & 0x0c) as u32, samples, rate as u32))
+}
+
+/// Where the first MPEG audio frame of a file is, when the file starts with neither an ID3v2 tag nor a frame (nor
+/// another container's marker): some damaged rips (their start lost and zeroed) open with megabytes of blank bytes,
+/// beyond symphonia's 1 MiB probe window, so it refuses them; FFmpeg skips to the first frame and plays the rest.
+/// The blank run is skipped whatever its length; then a frame counts only when the next two follow it where its
+/// length says (with the same version, layer and rate), so a stray 0xFF in junk isn't taken for one. 0: nothing to skip.
+pub(crate) fn mpeg_start(p: &Path) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(p) else { return 0 };
+    let mut b = vec![0u8; 16384];
+    let n = f.read(&mut b).unwrap_or(0);
+    b.truncate(n);
+    if n < 4 || b.starts_with(b"ID3") || [b"RIFF", b"fLaC", b"OggS", b"MAC ", b"APET"].iter().any(|m| b.starts_with(*m)) || mpeg_chain(&b, 0) { return 0; }
+    // past the blank run, in 1 MiB steps
+    let mut base = 0u64;
+    let nz = loop {
+        if let Some(i) = b.iter().position(|&x| x != 0) { break base + i as u64; }
+        if b.is_empty() { return 0; }
+        base += b.len() as u64;
+        b.resize(1 << 20, 0);
+        let n = f.read(&mut b).unwrap_or(0);
+        b.truncate(n);
+    };
+    // the first chained frame within 1 MiB of the blank run's end (plus room for the frames after it)
+    if f.seek(SeekFrom::Start(nz)).is_err() { return 0; }
+    b.resize((1 << 20) + 8192, 0);
+    let n = f.read(&mut b).unwrap_or(0);
+    b.truncate(n);
+    (0..b.len().min(1 << 20)).find(|&i| b[i] == 0xff && mpeg_chain(&b, i)).map_or(0, |i| nz + i as u64)
+}
+
+/// Whether a frame at `i` is followed by the next two where their lengths say, with the same version, layer and rate
+/// (the next one only, when `b` or the audio ends before the third: a tag at the end).
+fn mpeg_chain(b: &[u8], i: usize) -> bool {
+    let Some((n, key, _, _)) = b.get(i..).and_then(mpeg_frame) else { return false };
+    let (mut at, mut seen) = (i + n, 1);
+    while seen < 3 && at + 4 <= b.len() {
+        if seen == 2 && (b[at..].starts_with(b"TAG") || b[at..].starts_with(b"APETAGEX")) { break; }
+        match mpeg_frame(&b[at..]) { Some((m, k, _, _)) if k == key => { at += m; seen += 1; } _ => return false }
+    }
+    seen >= 2
+}
+
+/// A file seen from byte `off` on: what symphonia reads of an MPEG file with a blank lead-in (`mpeg_start`).
+struct FromOffset { f: std::fs::File, off: u64, len: u64 }
+impl std::io::Read for FromOffset {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.f.read(b) }
+}
+impl std::io::Seek for FromOffset {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        use std::io::SeekFrom::*;
+        let to = match to { Start(n) => Start(self.off + n), Current(d) => Current(d), End(d) => End(d) };
+        let at = self.f.seek(to)?;
+        if at < self.off { self.f.seek(Start(self.off))?; return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before the start")); }
+        Ok(at - self.off)
+    }
+}
+impl symphonia::core::io::MediaSource for FromOffset {
+    fn is_seekable(&self) -> bool { true }
+    fn byte_len(&self) -> Option<u64> { Some(self.len - self.off) }
+}
+
+/// A file for symphonia (playback and the scan both): an MPEG audio file from its first frame when blank bytes lead in.
+pub(crate) fn media_source(p: &Path, ext: &str) -> std::io::Result<Box<dyn symphonia::core::io::MediaSource>> {
+    let mut f = std::fs::File::open(p)?;
+    let off = if matches!(ext, "mp3" | "mp2" | "mp1" | "mpa") { mpeg_start(p) } else { 0 };
+    if off == 0 { return Ok(Box::new(f)); }
+    let len = f.metadata()?.len();
+    std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(off))?;
+    Ok(Box::new(FromOffset { f, off, len }))
 }
 
 /// DSF: the length from its header, the tags from the ID3 block its header points to.
@@ -775,7 +917,7 @@ fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Alb
         }
         let mut sm = db.prepare("INSERT INTO meta VALUES(?1,?2)").map_err(e)?;
         sm.execute(params!["size", size.to_string()]).map_err(e)?;
-        sm.execute(params!["version", "10"]).map_err(e)?;
+        sm.execute(params!["version", VERSION.to_string()]).map_err(e)?;
         // genres: each spelling folded to one (the most common way it's written), with their albums in the Artist
         // order and the album with the most tracks for a picture; most albums first
         {
@@ -820,4 +962,70 @@ fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Alb
     db.execute_batch("INSERT INTO track_fts(rowid, sx) SELECT id, sx FROM tracks; INSERT INTO lyric_fts(rowid, s) SELECT track, s FROM lyric_s;
         INSERT INTO artist_fts(rowid, nn) SELECT id, nn FROM artists; INSERT INTO track_fts(track_fts) VALUES('optimize'); INSERT INTO lyric_fts(lyric_fts) VALUES('optimize'); ANALYZE;").map_err(e)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mpeg_headers() {
+        // MPEG-1 layer III 128 kb/s 44.1 kHz: 417 bytes (418 padded); MPEG-2 layer III 64 kb/s 22.05 kHz: 208;
+        // MPEG-1 layer II 192 kb/s 48 kHz: 576; MPEG-1 layer I 384 kb/s 44.1 kHz: 416 (4-byte slots)
+        assert_eq!(mpeg_frame(&[0xff, 0xfb, 0x90, 0x00]).map(|f| f.0), Some(417));
+        assert_eq!(mpeg_frame(&[0xff, 0xfb, 0x92, 0x00]).map(|f| f.0), Some(418));
+        assert_eq!(mpeg_frame(&[0xff, 0xf3, 0x80, 0x00]).map(|f| f.0), Some(208));
+        assert_eq!(mpeg_frame(&[0xff, 0xfd, 0xa4, 0x00]).map(|f| f.0), Some(576));
+        assert_eq!(mpeg_frame(&[0xff, 0xff, 0xc0, 0x00]).map(|f| f.0), Some(416));
+        // reserved version, reserved layer, free format, bad bitrate, reserved rate
+        for h in [[0xff, 0xeb, 0x90, 0], [0xff, 0xf9, 0x90, 0], [0xff, 0xfb, 0x00, 0], [0xff, 0xfb, 0xf0, 0], [0xff, 0xfb, 0x9c, 0]] { assert_eq!(mpeg_frame(&h), None); }
+    }
+
+    /// Blank bytes (more than symphonia's 1 MiB probe window), junk with stray syncs, then frames: found exactly; a file
+    /// that starts with a frame or a tag is left alone.
+    #[test]
+    fn blank_lead_in() {
+        let frame = |pad: bool| { let mut f = vec![0xffu8, 0xfb, 0x90 | if pad { 2 } else { 0 }, 0x44]; f.resize(if pad { 418 } else { 417 }, 0x55); f };
+        let mut frames = Vec::new();
+        for k in 0..6 { frames.extend(frame(k % 3 == 1)); }
+        let junk = [0x12u8, 0xff, 0xfb, 0x90, 0x00, 0xff, 0xe3, 0x07, 0xff];
+        let p = std::env::temp_dir().join(format!("grovr_scan_leadin_{}.mp3", std::process::id()));
+        let mut file = vec![0u8; 2_500_000];
+        file.extend(junk);
+        file.extend(&frames);
+        std::fs::write(&p, &file).unwrap();
+        assert_eq!(mpeg_start(&p), 2_500_000 + junk.len() as u64);
+        // six frames of 1152 samples, junk between the fourth and fifth skipped, an ID3v1 tag at the end ignored
+        let four = 417 * 3 + 418;
+        let mut tail = frames[..four].to_vec();
+        tail.extend([0u8, 0xff, 0x13]);
+        tail.extend(&frames[four..]);
+        tail.extend(b"TAG");
+        tail.resize(tail.len() + 125, b' ');
+        let mut walk = file[..2_500_000 + junk.len()].to_vec();
+        walk.extend(&tail);
+        std::fs::write(&p, &walk).unwrap();
+        let secs = mpeg_walk_secs(&p, mpeg_start(&p)).unwrap();
+        assert!((secs - 6.0 * 1152.0 / 44100.0).abs() < 1e-9, "{secs}");
+        std::fs::write(&p, &frames).unwrap();
+        assert_eq!(mpeg_start(&p), 0);
+        let mut tagged = b"ID3\x03\0\0\0\0\0\0".to_vec();
+        tagged.extend(&file);
+        std::fs::write(&p, &tagged).unwrap();
+        assert_eq!(mpeg_start(&p), 0);
+        std::fs::write(&p, vec![0u8; 3_000_000]).unwrap();
+        assert_eq!(mpeg_start(&p), 0);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// SCAN_READ="<file>;<file>…" prints what the scan reads from each: the first frame's offset, length, tags.
+    #[test]
+    fn read_env() {
+        let Ok(v) = std::env::var("SCAN_READ") else { return };
+        for f in v.split(';').filter(|f| !f.is_empty()) {
+            let p = Path::new(f);
+            let (m, _) = read(p, false);
+            println!("{f}: first frame at {}, ok {}, {:.6} s | {} | {} | {} | {} | {}", mpeg_start(p), m.ok, m.secs, m.title, m.artist, m.album, m.year, m.no);
+        }
+    }
 }

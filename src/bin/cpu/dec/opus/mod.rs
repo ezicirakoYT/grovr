@@ -1,5 +1,6 @@
 //! Opus (RFC 6716 with the RFC 8251 fixes): SILK, CELT and hybrid frames of every bandwidth and frame size, mono,
-//! stereo and multistream surround (channel mapping family 1, up to 8 channels, put into WAV order), always
+//! stereo and multistream surround (channel mapping family 1, up to 8 channels, put into WAV order), ambisonics
+//! (family 2, and family 3 with its demixing matrix, RFC 8486: ACN channel order, as libopus outputs them), always
 //! decoded at Opus' own 48 kHz. Containers: Ogg Opus (RFC 7845: pre-skip, granule positions for the exact
 //! length and end trimming, the header's output gain, R128 gain tags, bisection seeking) and Matroska / WebM with
 //! an Opus track (CodecPrivate = OpusHead, CodecDelay, DiscardPadding, Cues). Seeks decode 1 s of pre-roll
@@ -28,8 +29,15 @@ const CHUNK: usize = 16384;
 /// hundred ms more; 1 s settles both (and costs a few ms).
 const PREROLL: i64 = 48000;
 
-/// OpusHead (RFC 7845 §5.1).
-struct Head { channels: usize, pre_skip: i64, gain: i16, streams: usize, coupled: usize, mapping: Vec<u8>, family: u8 }
+/// OpusHead (RFC 7845 §5.1). Family 3 has no channel mapping: its streams' channels go, in order, through the
+/// demixing matrix (`demix`, channels × (streams + coupled), column-major, Q15) to the output channels.
+struct Head { channels: usize, pre_skip: i64, gain: i16, streams: usize, coupled: usize, mapping: Vec<u8>, family: u8, demix: Vec<i16> }
+
+/// Whether a channel count is ambisonic (RFC 8486 §3.1): (order + 1)² channels, plus optionally a non-diegetic
+/// stereo pair, up to order 14.
+fn ambisonic(channels: usize) -> bool {
+    (0..=14usize).any(|o| channels == (o + 1) * (o + 1) || channels == (o + 1) * (o + 1) + 2)
+}
 
 fn head(b: &[u8]) -> Result<Head, String> {
     if b.len() < 19 || &b[0..8] != b"OpusHead" { return Err("not an Opus stream (no OpusHead)".into()); }
@@ -39,16 +47,23 @@ fn head(b: &[u8]) -> Result<Head, String> {
     let gain = i16::from_le_bytes([b[16], b[17]]);
     let family = b[18];
     if channels == 0 { return Err("Opus stream with no channels".into()); }
+    let mut demix = Vec::new();
     let (streams, coupled, mapping) = if family == 0 {
         if channels > 2 { return Err("bad Opus header (family 0 with more than 2 channels)".into()); }
         (1, channels - 1, if channels == 2 { vec![0, 1] } else { vec![0] })
+    } else if family == 3 {
+        if b.len() < 21 || !ambisonic(channels) { return Err("bad Opus header (family 3 with a non-ambisonic channel count)".into()); }
+        let (n, m) = (b[19] as usize, b[20] as usize);
+        let cols = n + m;
+        if n == 0 || m > n || cols > 255 || b.len() < 21 + 2 * channels * cols { return Err("bad Opus header (short demixing matrix)".into()); }
+        demix = b[21..21 + 2 * channels * cols].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        (n, m, (0..cols as u8).collect())
     } else {
         if b.len() < 21 + channels { return Err("bad Opus header (short channel mapping)".into()); }
         if family == 1 && channels > 8 { return Err("bad Opus header (family 1 with more than 8 channels)".into()); }
-        if family == 3 { return Err("Opus ambisonics with a demixing matrix (mapping family 3) is not supported".into()); }
         (b[19] as usize, b[20] as usize, b[21..21 + channels].to_vec())
     };
-    Ok(Head { channels, pre_skip, gain, streams, coupled, mapping, family })
+    Ok(Head { channels, pre_skip, gain, streams, coupled, mapping, family, demix })
 }
 
 /// Output channel c takes decoded channel order[c]: Vorbis order (family 1) into WAV order.
@@ -289,7 +304,11 @@ pub fn open(path: &Path, at: f64) -> Result<(Box<dyn Stream>, u64), String> {
     let h = &f.head;
     let total = f.total.unwrap_or(i64::MAX);
     let want = if at.is_finite() && at > 0.0 { ((at * 48000.0).round() as i64).min(if f.total.is_some() { total } else { i64::MAX }) } else { 0 };
-    let dec = dec::MsDecoder::new(h.channels, h.streams, h.coupled, &h.mapping, h.gain)?;
+    let dec = if h.family == 3 {
+        dec::MsDecoder::new(h.mapping.len(), h.streams, h.coupled, &h.mapping, h.gain)?.demixed(h.channels, &h.demix)
+    } else {
+        dec::MsDecoder::new(h.channels, h.streams, h.coupled, &h.mapping, h.gain)?
+    };
     let mut s = Opus {
         src: f.src, dec, streams: h.streams, ch: h.channels, order: wav_order(h.family, h.channels), pre_skip: h.pre_skip, t0: f.t0,
         cursor: None, total, want, skip_before: want - PREROLL, pcm: Vec::new(), out: Vec::new(), out_pos: 0, done: false,
@@ -370,6 +389,28 @@ mod tests {
         blk.extend_from_slice(&[1, 2, 3]);
         assert_eq!(flac_picture(&blk), Some((3, vec![1, 2, 3])));
         assert_eq!(flac_picture(&blk[..blk.len() - 1]), None);
+    }
+
+    /// OpusHead of mapping family 3: an ambisonic channel count and a full demixing matrix are required.
+    #[test]
+    fn family3_head() {
+        let mk = |ch: u8, n: u8, m: u8, matrix: usize| {
+            let mut b = b"OpusHead".to_vec();
+            b.extend_from_slice(&[1, ch, 0x38, 1, 0x80, 0xbb, 0, 0, 0, 0, 3, n, m]);
+            b.extend((0..matrix).flat_map(|i| (i as i16 * 7 - 30).to_le_bytes()));
+            b
+        };
+        let h = head(&mk(4, 2, 2, 16)).unwrap();
+        assert_eq!((h.channels, h.streams, h.coupled, h.family), (4, 2, 2, 3));
+        assert_eq!(h.mapping, vec![0, 1, 2, 3]);
+        assert_eq!(h.demix.len(), 16);
+        assert_eq!((h.demix[0], h.demix[15]), (-30, 75));
+        // 9 + 2 non-diegetic channels from 10 streams, one coupled: an 11 × 11 matrix
+        assert!(head(&mk(11, 10, 1, 121)).is_ok());
+        assert!(head(&mk(4, 2, 2, 15)).is_err());
+        assert!(head(&mk(5, 3, 2, 25)).is_err());
+        assert!(head(&mk(4, 0, 0, 0)).is_err());
+        assert!(ambisonic(1) && ambisonic(6) && ambisonic(225) && ambisonic(227) && !ambisonic(10) && !ambisonic(256));
     }
 
     /// OPUS_BENCH=<file>;<file>… decodes each file in process and prints the speed (run with --nocapture)

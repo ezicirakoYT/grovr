@@ -410,6 +410,10 @@ pub struct MsDecoder {
     mapping: Vec<u8>,
     gain: f32,
     buf: Vec<f32>,
+    /// mapping family 3: the output channels and the demixing matrix (output × decoded channel, column-major,
+    /// already scaled from Q15), and the decoded channels before it
+    demix: Option<(usize, Vec<f32>)>,
+    pre: Vec<f32>,
 }
 
 impl MsDecoder {
@@ -422,7 +426,14 @@ impl MsDecoder {
         }
         let streams_v = (0..streams).map(|s| Decoder::new(if s < coupled { 2 } else { 1 })).collect();
         let gain = if gain_q8 != 0 { ((6.48814081e-4f32 * gain_q8 as f32) as f64 * std::f64::consts::LN_2).exp() as f32 } else { 1.0 };
-        Ok(MsDecoder { channels, streams: streams_v, coupled, mapping: mapping[..channels].to_vec(), gain, buf: vec![0.0; MAX_FRAME * 2] })
+        Ok(MsDecoder { channels, streams: streams_v, coupled, mapping: mapping[..channels].to_vec(), gain, buf: vec![0.0; MAX_FRAME * 2], demix: None, pre: Vec::new() })
+    }
+
+    /// The decoder of a family 3 stream (decoded with an identity mapping): its channels go through the demixing
+    /// matrix (Q15, `rows` × channels, column-major, as in the OpusHead) into `rows` output channels.
+    pub fn demixed(mut self, rows: usize, matrix: &[i16]) -> Self {
+        self.demix = Some((rows, matrix.iter().map(|&v| v as f32 * (1.0 / 32768.0)).collect()));
+        self
     }
 
     pub fn reset(&mut self) { for s in &mut self.streams { s.reset(); } }
@@ -430,6 +441,26 @@ impl MsDecoder {
     /// Decodes one multistream packet, appending its samples (interleaved, in mapping order) to `out`.
     /// The samples per channel appended (0: an unreadable packet that names no length).
     pub fn decode(&mut self, data: &[u8], out: &mut Vec<f32>) -> usize {
+        let Some((rows, m)) = self.demix.take() else { return self.decode_streams(data, out) };
+        let mut pre = std::mem::take(&mut self.pre);
+        pre.clear();
+        let n = self.decode_streams(data, &mut pre);
+        // as libopus: each output sample sums its decoded channels' terms in stream order, from 0
+        let cols = self.channels;
+        let base = out.len();
+        out.resize(base + n * rows, 0.0);
+        for (f, o) in pre.chunks_exact(cols).zip(out[base..].chunks_exact_mut(rows)) {
+            for (j, &x) in f.iter().enumerate() {
+                for (r, v) in o.iter_mut().enumerate() { *v += m[j * rows + r] * x; }
+            }
+        }
+        self.pre = pre;
+        self.demix = Some((rows, m));
+        n
+    }
+
+    /// The streams' channels in mapping order (before any demixing).
+    fn decode_streams(&mut self, data: &[u8], out: &mut Vec<f32>) -> usize {
         let ns = self.streams.len();
         // the packet's length: the first stream's (all must agree)
         let Some(first) = parse(data, ns > 1) else { return 0 };
@@ -482,6 +513,29 @@ mod tests {
         assert_eq!(toc_bandwidth(0x80), NB);
         assert_eq!(toc_bandwidth(0xA0), WB);
         assert_eq!(toc_bandwidth(0x70), FB);
+    }
+    /// Family 3: the demixed output is the matrix times the plain decode (here ½ · a swap of the pair's channels
+    /// plus the mono streams), summed as libopus does.
+    #[test]
+    fn demixing_matrix() {
+        let mut x = 0x1357_9BDFu32;
+        let mut plain = MsDecoder::new(4, 3, 1, &[0, 1, 2, 3], 0).unwrap();
+        // 4 outputs × 4 decoded channels, column-major: out0 = ½·d1, out1 = ½·d0, out2 = ½·d2 − ¼·d3, out3 = ¼·d3
+        let m: [i16; 16] = [0, 16384, 0, 0, 16384, 0, 0, 0, 0, 0, 16384, 0, 0, 0, -8192, 8192];
+        let mut demix = MsDecoder::new(4, 3, 1, &[0, 1, 2, 3], 0).unwrap().demixed(4, &m);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for i in 0..400usize {
+            let len = 20 + (i * 37) % 300;
+            let p: Vec<u8> = (0..len).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as u8 }).collect();
+            a.clear();
+            b.clear();
+            let n = plain.decode(&p, &mut a);
+            assert_eq!(demix.decode(&p, &mut b), n);
+            assert_eq!(b.len(), a.len());
+            for (d, o) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+                assert_eq!(o, [0.5 * d[1], 0.5 * d[0], 0.5 * d[2] - 0.25 * d[3], 0.25 * d[3]]);
+            }
+        }
     }
     #[test]
     fn garbage_packets_dont_panic() {

@@ -2,6 +2,7 @@
 //! and the decoding of one 'COMP' block: the stages are created from the block's 16-bit method word, set up
 //! from the start of its range-coded stream (output stage, predictor, residual coder, in that order), and then
 //! run in turn.
+use super::dual;
 use super::lpc;
 use super::nlms;
 use super::post::Post;
@@ -37,11 +38,15 @@ pub struct BlockRef {
     pub samples: u32,
     /// First frame of the block.
     pub frame: u64,
+    /// Float files: the block's 'DETA' chunk (payload offset, size), the chunk right after it.
+    pub deta: Option<(u64, u32)>,
 }
 
 pub struct Layout {
     pub head: Header,
     pub blocks: Vec<BlockRef>,
+    /// DualStream (.ofs): the blocks use the quantising predictor (kind 4), so the audio is lossy.
+    pub lossy: bool,
 }
 
 fn u32le(b: &[u8]) -> u32 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) }
@@ -59,8 +64,8 @@ pub fn layout(f: &mut File) -> Result<Layout, String> {
     }
     let mut ch = [0u8; 8];
     if !rd(f, pos, &mut ch) { return Err("not an OptimFROG file".into()); }
-    if &ch[0..4] == b"OFRX" { return Err("IEEE float OptimFROG files are not supported".into()); }
-    if &ch[0..4] != b"OFR " { return Err("not an OptimFROG file".into()); }
+    // 'OFRX': an IEEE float file (same header, a float sample type)
+    if &ch[0..4] != b"OFR " && &ch[0..4] != b"OFRX" { return Err("not an OptimFROG file".into()); }
     let msize = u32le(&ch[4..8]) as u64;
     if !(15..=1024).contains(&msize) { return Err("bad OptimFROG header".into()); }
     let mut m = vec![0u8; msize as usize];
@@ -74,6 +79,7 @@ pub fn layout(f: &mut File) -> Result<Layout, String> {
     if head.stype > 10 || head.cfg > 1 || head.rate == 0 { return Err("unsupported OptimFROG sample format".into()); }
     pos += 8 + msize;
     let mut blocks = Vec::new();
+    let mut lossy = false;
     let mut frame = 0u64;
     let chn = head.channels() as u64;
     while pos + 8 <= len {
@@ -83,19 +89,21 @@ pub fn layout(f: &mut File) -> Result<Layout, String> {
         if !id.iter().all(|c| c.is_ascii_graphic() || *c == b' ') { break; }
         let size = u32le(&ch[4..8]);
         if &id == b"COMP" {
-            let mut b = [0u8; 8];
+            let mut b = [0u8; 12];
             if size < 14 || !rd(f, pos + 8, &mut b) { break; }
             let samples = u32le(&b[4..8]);
-            blocks.push(BlockRef { off: pos + 8, size, samples, frame });
+            if (u16::from_le_bytes([b[10], b[11]]) >> 6) & 0x1f == 4 { lossy = true; }
+            blocks.push(BlockRef { off: pos + 8, size, samples, frame, deta: None });
             frame += samples as u64 / chn;
         }
+        if &id == b"DETA" { if let Some(b) = blocks.last_mut() { if b.deta.is_none() { b.deta = Some((pos + 8, size)); } } }
         pos += 8 + size as u64;
     }
-    Ok(Layout { head, blocks })
+    Ok(Layout { head, blocks, lossy })
 }
 
 /// CRC-32 (IEEE, reflected), as the block checksum.
-fn crc32(b: &[u8]) -> u32 {
+pub fn crc32(b: &[u8]) -> u32 {
     let mut t = [0u32; 256];
     for (i, e) in t.iter_mut().enumerate() {
         let mut c = i as u32;
@@ -123,6 +131,9 @@ enum Pred {
     Lpc2(lpc::Stereo),
     Nlms(nlms::Predictor),
     Cascade(nlms::Plain),
+    /// DualStream: the classic predictor over quantised samples.
+    Dual1(lpc::Mono, dual::Steps),
+    Dual2(lpc::Stereo, dual::Steps),
 }
 
 /// One block being decoded.
@@ -149,6 +160,21 @@ fn lambda(rc: &mut Rc) -> f64 {
     (x - 1.0) / x
 }
 
+/// The classic predictor's parameters (λ, period, order) and the predictor (Lpc1 or Lpc2).
+fn classic(rc: &mut Rc, ch: usize) -> Result<Pred, String> {
+    let l = lambda(rc);
+    let p = rc.shift(3);
+    let period = if p == 7 { rc.u16() + 1 } else { PERIOD[p as usize] };
+    let o = rc.shift(5);
+    Ok(if ch == 1 {
+        let n = if o == 31 { rc.u8() as usize + 1 } else { ORDER.get(o as usize).ok_or("bad predictor order")?.0 };
+        Pred::Lpc1(lpc::Mono::new(n, period, l)?)
+    } else {
+        let (n, c) = if o == 31 { (rc.u8() as usize + 1, rc.u8() as usize) } else { *ORDER.get(o as usize).ok_or("bad predictor order")? };
+        Pred::Lpc2(lpc::Stereo::new(n, c, period, l)?)
+    })
+}
+
 impl BlockDec {
     /// `payload`: the 'COMP' chunk's bytes after its size; `whole`: false for the cut-off last block of a
     /// truncated file (decoded as far as its bytes go, without the checksum).
@@ -158,30 +184,26 @@ impl BlockDec {
         let samples = u32le(&payload[4..8]) as usize;
         let (stype, cfg) = (payload[8], payload[9]);
         let method = u16::from_le_bytes([payload[10], payload[11]]) as u32;
-        if stype > 7 { return Err("floating-point OptimFROG is not supported yet".into()); }
+        if stype > 10 { return Err("unsupported sample type".into()); }
         if cfg > 1 { return Err("unsupported channel layout".into()); }
         let ch = cfg as usize + 1;
         let bits = TYPE_BITS[stype as usize];
         let (pk, kp, kr) = (method & 0x3f, (method >> 6) & 0x1f, (method >> 11) & 0x1f);
         let mut rc = Rc::new(payload[13..].to_vec());
-        let post = Post::new(&mut rc, pk, ch, bits)?;
+        let mut post = Post::new(&mut rc, pk, ch, bits)?;
         let pbits = post.bits();
         let pred = match kp {
-            1 => {
-                let l = lambda(&mut rc);
-                let p = rc.shift(3);
-                let period = if p == 7 { rc.u16() + 1 } else { PERIOD[p as usize] };
-                let o = rc.shift(5);
-                if ch == 1 {
-                    let n = if o == 31 { rc.u8() as usize + 1 } else { ORDER.get(o as usize).ok_or("bad predictor order")?.0 };
-                    Pred::Lpc1(lpc::Mono::new(n, period, l)?)
-                } else {
-                    let (n, c) = if o == 31 { (rc.u8() as usize + 1, rc.u8() as usize) } else { *ORDER.get(o as usize).ok_or("bad predictor order")? };
-                    Pred::Lpc2(lpc::Stereo::new(n, c, period, l)?)
-                }
-            }
+            1 => classic(&mut rc, ch)?,
             2 => Pred::Cascade(nlms::Plain::new(&mut rc, ch, post.rlo, post.rhi)?),
             3 => Pred::Nlms(nlms::Predictor::new(&mut rc, ch, samples, post.rlo, post.rhi)?),
+            4 => {
+                post.lossy(bits);
+                match classic(&mut rc, ch)? {
+                    Pred::Lpc1(p) => Pred::Dual1(p, dual::Steps::new(&mut rc, 1, samples as u32)?),
+                    Pred::Lpc2(p) => Pred::Dual2(p, dual::Steps::new(&mut rc, 2, samples as u32 / 2)?),
+                    _ => unreachable!(),
+                }
+            }
             _ => return Err(format!("unsupported predictor {kp}")),
         };
         let resid = match kr {
@@ -225,6 +247,28 @@ impl BlockDec {
                     *v = s;
                     if s < lo || s > hi { ok = false; break; }
                     p.push(s as f64);
+                }
+                ok
+            }
+            Pred::Dual1(p, st) => {
+                let mut ok = true;
+                for v in x.iter_mut() {
+                    let Some(q) = st.next() else { ok = false; break };
+                    let s = dual::rebuild(p.predict(), q[0], *v, sh);
+                    *v = s;
+                    p.push(s as f64);
+                }
+                ok
+            }
+            Pred::Dual2(p, st) => {
+                let mut ok = true;
+                for f in x.chunks_exact_mut(2) {
+                    let Some(q) = st.next() else { ok = false; break };
+                    for c in 0..2 {
+                        let s = dual::rebuild(p.predict(c), q[c], f[c], sh);
+                        f[c] = s;
+                        p.push(c, s as f64);
+                    }
                 }
                 ok
             }

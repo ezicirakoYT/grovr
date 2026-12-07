@@ -145,12 +145,13 @@ fn open(path: &Path, at: f64, replay: u8) -> Result<Opened, String> {
         let rg = Rg { track: i.rg_track_gain, track_peak: i.rg_track_peak, album: i.rg_album_gain, album_peak: i.rg_album_peak };
         return Ok(Opened { src: Box::new(Own(s)), start, gain: rg.gain(replay) });
     }
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mss = MediaSourceStream::new(crate::scan::media_source(path, &ext).map_err(|e| e.to_string())?, Default::default());
     let mut hint = Hint::new();
     hint.with_extension(&ext);
+    // an MPEG file without a Xing / Info header: no gapless trim, and symphonia's guessed length mustn't cut it short
+    let gapless = !(matches!(ext.as_str(), "mp3" | "mp2" | "mp1" | "mpa") && crate::scan::mpeg_no_info(path));
     let mut probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
+        .format(&hint, mss, &FormatOptions { enable_gapless: gapless, ..Default::default() }, &MetadataOptions::default())
         .map_err(|e| e.to_string())?;
     let mut rg = Rg::default();
     if let Some(m) = probed.metadata.get() { if let Some(r) = m.current() { rg.read(r.tags()); } }

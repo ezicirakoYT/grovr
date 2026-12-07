@@ -6,13 +6,14 @@
 //! Seeking starts at an independent frame (usacIndependencyFlag) a few frames before the target, as USAC's
 //! random access does, and drops what comes before the target.
 //!
-//! Not decoded: the LPD core (ACELP / TCX frames come out silent until the next independent frame), MPEG
-//! Surround 2-1-2 (its mono downmix plays on both channels), SBR's 8:3 and 4:1 ratios, PVC, the harmonic
+//! The LPD core (ACELP / TCX, lpd.rs) decodes speech-like frames and the transitions between it and FD.
+//!
+//! Not decoded: MPEG Surround 2-1-2 (its mono downmix plays on both channels), SBR's 8:3 and 4:1 ratios, PVC, the harmonic
 //! transposer (plain patching instead), inter-TES shaping and pre-flattening, time-warped MDCT, and DRC /
 //! loudness normalisation (the output is the plain decode, as with DRC off).
 //!
 //! Parts: config (UsacConfig), arith (spectral arithmetic decoder, arith_tables), fd (the core coder, stereo,
-//! TNS, filterbank).
+//! TNS, filterbank), lpd (ACELP, TCX, LPC, FAC, bass postfilter; lpd_tables).
 use super::super::{Info, Stream};
 use super::bits::Bits;
 use super::{mp4, read_unit, track_asc, Unit};
@@ -25,6 +26,8 @@ mod arith;
 mod arith_tables;
 pub mod config;
 mod fd;
+mod lpd;
+mod lpd_tables;
 
 use config::{Config, CPE, EXT, LFE, SCE};
 use fd::{Bank, Chan, Stereo};
@@ -205,21 +208,24 @@ impl Decoder {
     /// UsacSingleChannelElement / UsacLfeElement.
     fn single(&mut self, b: &mut Bits, i: usize, indep: bool) -> Result<(), fd::Bad> {
         let ec = &self.cfg.elems[i];
-        let (sfi, nf, tw) = (self.cfg.sf_index, ec.noise_filling, ec.tw_mdct);
+        let (sfi, nf, tw, rate) = (self.cfg.sf_index, ec.noise_filling, ec.tw_mdct, self.cfg.core_rate);
         let lfe = self.elems[i].kind == LFE;
         let c = &mut self.elems[i].ch[0];
         if lfe {
             c.fd_stream(b, sfi, false, false, false, false, indep)?;
             if c.seq[0] != fd::ONLY_LONG { return Err(fd::Bad); }
+            c.apply_tns();
+            c.synth(&mut self.bank);
+        } else if b.bit() {
+            // core_mode 1: the LPD coder
+            c.lpd_frame(b, indep, rate)?;
         } else {
-            // core_mode: the LPD (ACELP / TCX) coder isn't supported
-            if b.bit() { return Err(fd::Bad); }
             let tns = b.bit();
             c.tns_on = tns;
             c.fd_stream(b, sfi, nf, false, tw, tns, indep)?;
+            c.apply_tns();
+            c.synth(&mut self.bank);
         }
-        c.apply_tns();
-        c.synth(&mut self.bank);
         if !lfe && !self.sbr_data(b, i, 1, indep) { return Err(fd::Bad); }
         self.finish(i, 1);
         Ok(())
@@ -230,20 +236,44 @@ impl Decoder {
     /// both channels, and true is returned (the frame can't be read past it).
     fn pair(&mut self, b: &mut Bits, i: usize, indep: bool) -> Result<bool, fd::Bad> {
         let ec = &self.cfg.elems[i];
-        let (sfi, nf, tw, sci) = (self.cfg.sf_index, ec.noise_filling, ec.tw_mdct, ec.stereo_config);
+        let (sfi, nf, tw, sci, rate) = (self.cfg.sf_index, ec.noise_filling, ec.tw_mdct, ec.stereo_config, self.cfg.core_rate);
         let e = &mut self.elems[i];
         let st = e.stereo.as_mut().unwrap();
         let [c0, c1] = &mut e.ch[..] else { return Err(fd::Bad) };
         if sci == 1 {
-            if b.bit() { return Err(fd::Bad); }
-            let tns = b.bit();
-            c0.tns_on = tns;
-            c0.fd_stream(b, sfi, nf, false, tw, tns, indep)?;
-            c0.apply_tns();
-            c0.synth(&mut self.bank);
+            if b.bit() {
+                c0.lpd_frame(b, indep, rate)?;
+            } else {
+                let tns = b.bit();
+                c0.tns_on = tns;
+                c0.fd_stream(b, sfi, nf, false, tw, tns, indep)?;
+                c0.apply_tns();
+                c0.synth(&mut self.bank);
+            }
         } else {
             let lpd = [b.bit(), b.bit()];
-            if lpd[0] || lpd[1] { return Err(fd::Bad); }
+            if lpd[0] || lpd[1] {
+                // an LPD channel: no stereo tools, each channel on its own (an FD one with its own TNS flag)
+                st.no_common();
+                st.prev_ok = false;
+                for (c, l) in [(c0, lpd[0]), (c1, lpd[1])] {
+                    if l {
+                        c.lpd_frame(b, indep, rate)?;
+                    } else {
+                        let tns = b.bit();
+                        c.tns_on = tns;
+                        c.fd_stream(b, sfi, nf, false, tw, tns, indep)?;
+                        c.apply_tns();
+                        c.synth(&mut self.bank);
+                    }
+                }
+                let sbr_ch = if sci == 0 || sci == 3 { 2 } else { 1 };
+                if !self.sbr_data(b, i, sbr_ch, indep) { return Err(fd::Bad); }
+                self.finish(i, 2);
+                if sci == 0 { return Ok(false); }
+                if sci != 3 { let [o0, o1] = &mut self.elems[i].out; o1.copy_from_slice(o0); }
+                return Ok(true);
+            }
             // StereoCoreToolInfo
             let tns_active = b.bit();
             let common_window = b.bit();
@@ -433,7 +463,8 @@ fn independent(f: &mut File, u: &Unit) -> bool {
 }
 
 /// Frames decoded (and dropped) before the wanted one after a seek: the overlap needs one, SBR's envelopes and
-/// filterbanks a few more.
+/// filterbanks a few more. (An independent frame that continues LPD relies on state from before it, which only
+/// its AudioPreRoll would restore: such a seek starts from approximate LPD state.)
 fn preroll(cfg: &Config) -> usize { if cfg.sbr() { 8 } else { 2 } }
 
 pub fn open(path: &Path, at: f64) -> Result<(Box<dyn Stream>, u64), String> {

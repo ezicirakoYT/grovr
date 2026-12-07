@@ -19,7 +19,7 @@ use std::path::Path;
 mod fm;
 mod gb;
 mod huc;
-mod inflate;
+pub(super) mod inflate;
 mod nes;
 mod opl;
 mod opm;

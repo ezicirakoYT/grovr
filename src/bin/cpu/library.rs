@@ -51,7 +51,7 @@ const CACHE_MAX: usize = 4096;
 /// A word that names a file format ("flac", "mp3"): it also finds the tracks of that format.
 fn is_format(w: &str) -> bool {
     matches!(w, "flac" | "mp3" | "m4a" | "m4b" | "mp4" | "aac" | "alac" | "wav" | "dsf" | "dff" | "dsd" | "ogg" | "oga" | "opus" | "ape" | "wv" | "tta" | "tak" | "shn"
-        | "wma" | "aif" | "aiff" | "caf" | "mpc" | "ofr" | "ac3" | "dts" | "mka" | "webm" | "mkv" | "spc" | "nsf" | "nsfe" | "gbs" | "vgm" | "vgz"
+        | "wma" | "aif" | "aiff" | "caf" | "mpc" | "ofr" | "ac3" | "dts" | "mka" | "webm" | "mkv" | "spc" | "nsf" | "nsfe" | "gbs" | "vgm" | "vgz" | "psf" | "minipsf" | "gsf" | "minigsf"
         | "mid" | "midi" | "mod" | "xm" | "it" | "s3m" | "mptm" | "mp2" | "amr" | "spx" | "adx" | "hca" | "at3" | "brstm")
 }
 /// An album's own search text (SQL over `al`): what an artist's album must hold for a plain search to list them.

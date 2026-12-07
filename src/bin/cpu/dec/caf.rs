@@ -1,5 +1,6 @@
-//! Apple Core Audio Format (.caf): linear PCM (integer or float, either byte order, any channel count) and ALAC
-//! (Apple Lossless), decoded here following Apple's open-source ALAC reference (ALACDecoder, ag_dec, dp_dec, matrix_dec).
+//! Apple Core Audio Format (.caf): linear PCM (integer or float, either byte order, any channel count), G.711 µ-law /
+//! A-law, IMA4 (Apple's IMA ADPCM, the decoder in aiff.rs) and ALAC (Apple Lossless), decoded here following Apple's
+//! open-source ALAC reference (ALACDecoder, ag_dec, dp_dec, matrix_dec).
 //! Chunks read: desc (the format), data (the audio), pakt (ALAC packet sizes, priming and remainder frames),
 //! kuki (the ALACSpecificConfig), info (tags); chan and the rest are skipped.
 //!
@@ -25,6 +26,10 @@ struct Cfg { frame_len: u32, bits: u32, pb: u32, mb: u32, kb: u32, ch: usize }
 enum Kind {
     /// `size` bytes per sample, `bpp` bytes per frame.
     Pcm { size: usize, bpp: usize, float: bool, le: bool },
+    /// G.711, one byte per sample, `bpp` bytes per frame.
+    Law { alaw: bool, bpp: usize },
+    /// IMA4 packets of 64 frames, and the priming frames to drop at the start.
+    Ima4 { priming: u64 },
     /// Packets as (offset in the audio data, bytes), the stream frame each starts at, and the priming frames.
     Alac { cfg: Cfg, pk: Vec<(u64, u32)>, fstart: Vec<u64>, priming: u64 },
 }
@@ -114,6 +119,27 @@ fn parse(f: &mut File, want_tags: bool) -> Result<Caf, String> {
             if bpp < size * ch { return Err("bad PCM frame size".into()); }
             Ok(Caf { rate, ch, kind: Kind::Pcm { size, bpp, float, le: flags & 2 != 0 }, data, total: dlen / bpp as u64, info })
         }
+        b"ulaw" | b"alaw" => {
+            if ch == 0 || ch > 255 { return Err("bad channel count".into()); }
+            let bpp = if bpp == 0 { ch } else { bpp };
+            if bpp < ch { return Err("bad G.711 frame size".into()); }
+            Ok(Caf { rate, ch, kind: Kind::Law { alaw: fmt == b"alaw", bpp }, data, total: dlen / bpp as u64, info })
+        }
+        b"ima4" => {
+            if ch == 0 || ch > 255 { return Err("bad channel count".into()); }
+            let packets = dlen / (super::aiff::IMA4_BLOCK * ch) as u64;
+            // the packet table's valid frames leave out the encoder's priming and the last packet's padding (afconvert
+            // writes it; FFmpeg ignores it and plays the padding too)
+            let (valid, priming, remainder) = match &pakt {
+                Some(p) if p.len() >= 24 => (i64::from_be_bytes(p[8..16].try_into().unwrap()).max(0) as u64,
+                    i32::from_be_bytes(p[16..20].try_into().unwrap()).max(0) as u64, i32::from_be_bytes(p[20..24].try_into().unwrap()).max(0) as u64),
+                _ => (0, 0, 0),
+            };
+            let all = packets * 64;
+            let priming = priming.min(all);
+            let total = if valid > 0 { valid.min(all - priming) } else { all.saturating_sub(priming + remainder) };
+            Ok(Caf { rate, ch, kind: Kind::Ima4 { priming }, data, total, info })
+        }
         b"alac" => {
             let cfg = cookie(&kuki.ok_or("no ALAC cookie")?).ok_or("bad ALAC cookie")?;
             let p = pakt.ok_or("no packet table")?;
@@ -168,8 +194,14 @@ pub fn open(path: &Path, at: f64) -> Result<(Box<dyn Stream>, u64), String> {
         Kind::Pcm { size, bpp, float, le } => {
             f.seek(SeekFrom::Start(c.data + start * bpp as u64)).map_err(io)?;
             let bits = if float { 0 } else { size as u16 * 8 };
-            Ok((Box::new(Pcm { r: BufReader::with_capacity(1 << 16, f), rate: c.rate, ch: c.ch, bits, size, bpp, float, le, left, buf: Vec::new() }), start))
+            Ok((Box::new(Pcm { r: BufReader::with_capacity(1 << 16, f), rate: c.rate, ch: c.ch, bits, size, bpp, float, le, left, buf: Vec::new(), law: None }), start))
         }
+        Kind::Law { alaw, bpp } => {
+            f.seek(SeekFrom::Start(c.data + start * bpp as u64)).map_err(io)?;
+            let law = Some(super::aiff::law_table(alaw));
+            Ok((Box::new(Pcm { r: BufReader::with_capacity(1 << 16, f), rate: c.rate, ch: c.ch, bits: 0, size: 1, bpp, float: false, le: false, left, buf: Vec::new(), law }), start))
+        }
+        Kind::Ima4 { priming } => Ok((Box::new(super::aiff::Ima4::new(f, c.data, c.rate, c.ch, start + priming, left)?), start)),
         Kind::Alac { cfg, pk, fstart, priming } => {
             let s = start + priming;
             let next = fstart.partition_point(|&x| x <= s).saturating_sub(1);
@@ -191,7 +223,7 @@ pub fn probe(path: &Path) -> Option<Info> {
 
 // ---------- PCM
 
-struct Pcm { r: BufReader<File>, rate: u32, ch: usize, bits: u16, size: usize, bpp: usize, float: bool, le: bool, left: u64, buf: Vec<u8> }
+struct Pcm { r: BufReader<File>, rate: u32, ch: usize, bits: u16, size: usize, bpp: usize, float: bool, le: bool, left: u64, buf: Vec<u8>, law: Option<Box<[f32; 256]>> }
 
 impl Stream for Pcm {
     fn rate(&self) -> u32 { self.rate }
@@ -213,6 +245,7 @@ impl Stream for Pcm {
         let b = &self.buf[..n * bpp];
         let scale = 1.0 / (1u64 << (size * 8 - 1)) as f32;
         macro_rules! each { ($f:expr) => { for fr in b.chunks_exact(bpp) { for s in fr[..ch * size].chunks_exact(size) { out.push($f(s)); } } } }
+        if let Some(t) = self.law.as_deref() { each!(|s: &[u8]| t[s[0] as usize]); return true; }
         match (self.float, size, self.le) {
             (true, 4, true) => each!(|s: &[u8]| f32::from_le_bytes(s.try_into().unwrap())),
             (true, 4, false) => each!(|s: &[u8]| f32::from_be_bytes(s.try_into().unwrap())),

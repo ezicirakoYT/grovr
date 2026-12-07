@@ -17,7 +17,7 @@
 //! 15 s along the way (for the last few files) let later seeks start from the nearest one.
 mod apu;
 mod dsp;
-mod sjis;
+pub(super) mod sjis;
 #[cfg(test)]
 mod tests;
 
@@ -66,7 +66,7 @@ struct Tags {
 
 /// A tag string: up to the first NUL, trimmed; UTF-8 when it is, else Shift-JIS (code page 932, what Japanese
 /// rips use) when it parses as that, else Latin-1.
-fn text(b: &[u8]) -> String {
+pub(super) fn text(b: &[u8]) -> String {
     static SJIS: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
     let b = &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())];
     if let Ok(s) = std::str::from_utf8(b) { return s.trim().to_string(); }

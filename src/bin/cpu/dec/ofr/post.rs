@@ -17,6 +17,8 @@ pub struct Post {
     offset: [i64; 2],
     /// Kind 2 with a value set: index → sample.
     table: [Option<sparse::Set>; 2],
+    /// Clamp every sample (DualStream; see `lossy`).
+    clamp: bool,
 }
 
 fn floor_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b < 0 { q - 1 } else { q } }
@@ -32,7 +34,7 @@ pub fn range_bits(lo: i32, hi: i32) -> u32 {
 
 impl Post {
     pub fn new(rc: &mut Rc, kind: u32, ch: usize, bits: u32) -> Result<Post, String> {
-        let mut p = Post { ch, lo: [0; 2], hi: [0; 2], rlo: [0; 2], rhi: [0; 2], scale: [1; 2], offset: [0; 2], table: [None, None] };
+        let mut p = Post { ch, lo: [0; 2], hi: [0; 2], rlo: [0; 2], rhi: [0; 2], scale: [1; 2], offset: [0; 2], table: [None, None], clamp: false };
         match kind {
             1 => {
                 for c in 0..ch {
@@ -72,6 +74,14 @@ impl Post {
         Ok(p)
     }
 
+    /// DualStream: a quantised sample may overshoot the coded range, so every sample is clamped to the sample
+    /// type's range instead (the reduced ranges stay as coded).
+    pub fn lossy(&mut self, bits: u32) {
+        self.clamp = true;
+        self.lo = [(-(1i64 << (bits - 1))) as i32; 2];
+        self.hi = [((1i64 << (bits - 1)) - 1) as i32; 2];
+    }
+
     /// Bits the reduced values need (the predictor's wrap width and the residual coder's longest value).
     pub fn bits(&self) -> u32 {
         if self.ch == 1 { range_bits(self.rlo[0], self.rhi[0]) } else { range_bits(self.rlo[0].min(self.rlo[1]), self.rhi[0].max(self.rhi[1])) }
@@ -85,7 +95,7 @@ impl Post {
                 for v in x.iter_mut().skip(c).step_by(ch) {
                     match t.tab.get((*v as i64 - t.lo as i64) as usize) { Some(&s) if s != 0x0fff_ffff => *v = s, _ => return false }
                 }
-            } else if self.scale[c] != 1 || self.offset[c] != 0 {
+            } else if self.clamp || self.scale[c] != 1 || self.offset[c] != 0 {
                 for v in x.iter_mut().skip(c).step_by(ch) {
                     let y = (*v as i64 * self.scale[c] + self.offset[c]).clamp(self.lo[c] as i64, self.hi[c] as i64);
                     *v = y as i32;

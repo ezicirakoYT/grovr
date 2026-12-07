@@ -3,14 +3,15 @@
 ## Lossless
 - FLAC (.flac)
 - WAV, RF64, Wave64 (.wav, .rf64, .w64)
-- AIFF (.aif, .aiff, .aifc)
+- AIFF, AIFF-C incl. IMA4, µ-law, A-law, float (.aif, .aiff, .aifc)
 - Apple Lossless / ALAC (.m4a, .caf)
+- CAF: PCM, ALAC, IMA4, µ-law, A-law (.caf)
 - Monkey's Audio (.ape)
 - WavPack (.wv)
 - TTA (.tta)
 - TAK (.tak)
 - Shorten (.shn)
-- OptimFROG (.ofr)
+- OptimFROG, including IEEE float (.ofr)
 - MPEG-4 ALS (.als, .mp4)
 - WMA Lossless (.wma)
 - Dolby TrueHD / MLP (.thd, .mlp, .truehd)
@@ -21,8 +22,8 @@
 ## Lossy
 - MP3, MP2, MP1 (.mp3, .mp2, .mp1, .mpa)
 - AAC, HE-AAC v1/v2 (.m4a, .m4b, .mp4, .aac, .adts)
-- xHE-AAC / USAC (.m4a, .mp4), partial
-- Opus (.opus, .ogg, .webm, .mka)
+- xHE-AAC / USAC, including speech (LPD) frames (.m4a, .mp4); time-warped MDCT not decoded
+- Opus, including ambisonics (.opus, .ogg, .webm, .mka)
 - Vorbis (.ogg, .oga, .webm, .mka)
 - WMA Standard, WMA Pro, WMA Voice (.wma)
 - Dolby Digital / Digital Plus (.ac3, .ec3, .eac3)
@@ -31,6 +32,7 @@
 - Sony ATRAC1/3/3plus/9 (.aea, .oma, .aa3, .omg, .at3, .at9)
 - Speex (.spx)
 - AMR-NB / AMR-WB (.amr, .awb)
+- OptimFROG DualStream (.ofs)
 
 ## Game and synth
 - CRI ADX / HCA (.adx, .hca)
@@ -38,6 +40,8 @@
 - Super Nintendo (.spc)
 - NES (.nsf, .nsfe)
 - Game Boy (.gbs)
+- PlayStation (.psf, .minipsf)
+- Game Boy Advance (.gsf, .minigsf)
 - Chip-music logs (.vgm, .vgz)
 - Tracker modules (.mod, .s3m, .xm, .it, .mptm)
 - MIDI (.mid, .midi, .rmi, .kar)
@@ -47,6 +51,8 @@
 
 ## Not supported
 - Wwise (.wem)
-- PSF / USF / 2SF / GSF console rips
-- OptimFROG float mode and DualStream (.ofs)
+- PSF2 / USF / 2SF console rips
+- MPEG-4 ALS with RLS-LMS prediction
+- Monkey's Audio before 3.80, multichannel or float
+- Musepack SV4–SV6, CRI AHX, VBR HCA
 - Copy-protected files (DRM WMA, ATRAC, iTunes .m4p)

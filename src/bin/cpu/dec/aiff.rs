@@ -1,8 +1,9 @@
 //! AIFF and AIFF-C: a FORM of chunks, COMM (channels, frames, sample size, the rate as an 80-bit IEEE extended,
 //! and for AIFF-C a compression type) and SSND (an offset, a block size, then the interleaved frames).
 //! Plays big-endian PCM of 1…32 bits (left-justified in whole bytes), and the AIFF-C types NONE / twos / in24 /
-//! in32 (big-endian), sowt / 23ni (little-endian), raw (unsigned 8-bit), fl32 / fl64 (float) and ulaw / alaw
-//! (G.711). Tags: the 'ID3 ' chunk, then the NAME / AUTH / ANNO / (c) text chunks for what it left empty.
+//! in32 (big-endian), sowt / 23ni (little-endian), raw (unsigned 8-bit), fl32 / fl64 (float), ulaw / alaw
+//! (G.711) and ima4 (Apple's IMA ADPCM, also used by caf.rs). Tags: the 'ID3 ' chunk, then the NAME / AUTH / ANNO /
+//! (c) text chunks for what it left empty.
 use super::{tags, Info, Stream};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
@@ -20,6 +21,8 @@ enum Enc {
     F64,
     Ulaw,
     Alaw,
+    /// IMA ADPCM in 34-byte blocks per channel of 64 frames (`bytes` is the block size, COMM counts packets)
+    Ima4,
     /// a compression type Grovr doesn't decode (length and tags still read)
     Other([u8; 4]),
 }
@@ -137,12 +140,15 @@ fn parse(f: &mut File, want_tags: bool) -> Result<Hdr, String> {
         b"fl64" | b"FL64" => (Enc::F64, 0, 8),
         b"ulaw" | b"ULAW" => (Enc::Ulaw, 0, 1),
         b"alaw" | b"ALAW" => (Enc::Alaw, 0, 1),
+        b"ima4" => (Enc::Ima4, 0, IMA4_BLOCK),
         _ => (Enc::Other(ct), 0, 1),
     };
     let align = ch as u64 * bytes as u64;
     let frames = match enc {
-        // IMA ADPCM counts its 64-sample packets
-        Enc::Other(c) => if &c == b"ima4" { comm_frames.saturating_mul(64) } else { comm_frames },
+        // IMA4: COMM counts 64-frame packets. libsndfile's files hold a few more in SSND than COMM counts: FFmpeg
+        // plays those too, here COMM wins as it does for PCM
+        Enc::Ima4 => if comm_frames == 0 { avail / align * 64 } else { comm_frames.min(avail / align) * 64 },
+        Enc::Other(_) => comm_frames,
         // the frames COMM promises, as far as SSND holds them (all of SSND when COMM left 0)
         _ => if comm_frames == 0 { avail / align } else { comm_frames.min(avail / align) },
     };
@@ -150,7 +156,7 @@ fn parse(f: &mut File, want_tags: bool) -> Result<Hdr, String> {
 }
 
 /// G.711 µ-law and A-law expanded to 16-bit linear, as f32 at full scale.
-fn law_table(alaw: bool) -> Box<[f32; 256]> {
+pub(super) fn law_table(alaw: bool) -> Box<[f32; 256]> {
     let mut t = Box::new([0f32; 256]);
     for (i, o) in t.iter_mut().enumerate() {
         let v: i32 = if alaw {
@@ -231,7 +237,7 @@ impl Stream for Aiff {
                 let t = self.law.as_deref().unwrap();
                 for (o, &b) in dst.iter_mut().zip(src) { *o = t[b as usize]; }
             }
-            Enc::Other(_) => {}
+            Enc::Ima4 | Enc::Other(_) => {}
         }
         true
     }
@@ -242,6 +248,7 @@ pub fn open(path: &Path, at: f64) -> Result<(Box<dyn Stream>, u64), String> {
     let h = parse(&mut f, false)?;
     if let Enc::Other(c) = h.enc { return Err(format!("unsupported AIFF-C compression '{}'", String::from_utf8_lossy(&c))); }
     let start = ((at * h.rate as f64).round().max(0.0) as u64).min(h.frames);
+    if h.enc == Enc::Ima4 { return Ok((Box::new(Ima4::new(f, h.data, h.rate, h.ch, start, h.frames - start)?), start)); }
     let align = h.ch * h.bytes;
     f.seek(SeekFrom::Start(h.data + start * align as u64)).map_err(|e| e.to_string())?;
     let per_read = ((256 << 10) / align).clamp(1, 4096);
@@ -265,6 +272,95 @@ pub fn probe(path: &Path) -> Option<Info> {
     Some(i)
 }
 
+// ---------- IMA4
+
+/// Bytes of one channel's IMA4 block, and the frames it holds.
+pub(super) const IMA4_BLOCK: usize = 34;
+const IMA4_FRAMES: usize = 64;
+
+const IMA_STEP: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060,
+    1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132,
+    7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+const IMA_INDEX: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+
+/// One channel's IMA4 block: a big-endian header (the predictor's top 9 bits, the step index in the low 7), then 64
+/// 4-bit codes, low nibble first; into `out` at every `stride`th place. `st` is the channel's (predictor, step index)
+/// from the block before: as FFmpeg (and QuickTime before it) does, the header only replaces it when the step index
+/// differs or the predictor is more than 127 off, so the full 16-bit predictor carries over from block to block (the
+/// encoder keeps it too; restarting from the 9-bit header every block is up to 127 steps off, a DC shift).
+pub(super) fn ima4_block(b: &[u8], st: &mut (i32, i32), out: &mut [f32], stride: usize) {
+    let h = u16::from_be_bytes([b[0], b[1]]);
+    let (hp, hi) = ((h & 0xff80) as i16 as i32, ((h & 0x7f) as i32).min(88));
+    if st.1 != hi || (hp - st.0).abs() > 0x7f { *st = (hp, hi); }
+    let (mut pred, mut idx) = *st;
+    for (i, &byte) in b[2..IMA4_BLOCK].iter().enumerate() {
+        for (k, nib) in [byte & 15, byte >> 4].into_iter().enumerate() {
+            let step = IMA_STEP[idx as usize];
+            let mut d = step >> 3;
+            if nib & 4 != 0 { d += step; }
+            if nib & 2 != 0 { d += step >> 1; }
+            if nib & 1 != 0 { d += step >> 2; }
+            pred = (if nib & 8 != 0 { pred - d } else { pred + d }).clamp(-32768, 32767);
+            idx = (idx + IMA_INDEX[nib as usize]).clamp(0, 88);
+            out[(2 * i + k) * stride] = pred as f32 / 32768.0;
+        }
+    }
+    *st = (pred, idx);
+}
+
+/// IMA4 packets (one block per channel, channel after channel) as a stream.
+pub(super) struct Ima4 { f: File, rate: u32, ch: usize, skip: usize, left: u64, st: Vec<(i32, i32)>, raw: Vec<u8>, pcm: Vec<f32> }
+
+impl Ima4 {
+    /// Positioned at stream frame `first` (counted from the first packet at `data`), handing out `left` frames.
+    /// The predictor carried from block to block makes a packet depend on all before it, so a seek runs the state
+    /// through every packet before the target (no output; a seek 9:54 into 10 minutes of stereo, with the rest decoded,
+    /// takes a quarter of a second) to play exactly the samples playing through gives.
+    pub(super) fn new(mut f: File, data: u64, rate: u32, ch: usize, first: u64, left: u64) -> Result<Ima4, String> {
+        let pkt = IMA4_BLOCK * ch;
+        f.seek(SeekFrom::Start(data)).map_err(|e| e.to_string())?;
+        let mut s = Ima4 { f, rate, ch, skip: (first % IMA4_FRAMES as u64) as usize, left, st: vec![(0, 0); ch], raw: Vec::new(), pcm: vec![0.0; IMA4_FRAMES] };
+        let mut before = first / IMA4_FRAMES as u64;
+        while before > 0 {
+            let n = before.min(256) as usize;
+            s.raw.resize(n * pkt, 0);
+            let got = fill(&mut s.f, &mut s.raw) / pkt;
+            for (k, b) in s.raw[..got * pkt].chunks_exact(IMA4_BLOCK).enumerate() { ima4_block(b, &mut s.st[k % ch], &mut s.pcm, 1); }
+            if got < n { s.left = 0; break; }
+            before -= n as u64;
+        }
+        Ok(s)
+    }
+}
+
+impl Stream for Ima4 {
+    fn rate(&self) -> u32 { self.rate }
+    fn channels(&self) -> u16 { self.ch.min(u16::MAX as usize) as u16 }
+    fn bits(&self) -> u16 { 0 }
+    fn read(&mut self, out: &mut Vec<f32>) -> bool {
+        if self.left == 0 { return false; }
+        let (ch, pkt) = (self.ch, IMA4_BLOCK * self.ch);
+        // 64 packets (4096 frames) a read, fewer near the end
+        let want = (self.left + self.skip as u64).div_ceil(IMA4_FRAMES as u64).min(64) as usize;
+        self.raw.resize(want * pkt, 0);
+        let got = fill(&mut self.f, &mut self.raw) / pkt;
+        if got == 0 { self.left = 0; return false; }
+        self.pcm.resize(got * IMA4_FRAMES * ch, 0.0);
+        for (p, b) in self.raw[..got * pkt].chunks_exact(pkt).enumerate() {
+            for (c, blk) in b.chunks_exact(IMA4_BLOCK).enumerate() { ima4_block(blk, &mut self.st[c], &mut self.pcm[p * IMA4_FRAMES * ch + c..], ch); }
+        }
+        let n = ((got * IMA4_FRAMES - self.skip) as u64).min(self.left) as usize;
+        out.extend_from_slice(&self.pcm[self.skip * ch..(self.skip + n) * ch]);
+        // a short read is the end of a truncated file
+        self.left = if got < want { 0 } else { self.left - n as u64 };
+        self.skip = 0;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +382,75 @@ mod tests {
                 None => println!("{p}: None"),
             }
         }
+    }
+
+    /// An AIFF-C file of `ch` channels and `pk` IMA4 packets (COMM counting `comm` of them), from a byte generator.
+    fn ima4_file(ch: usize, pk: usize, comm: u32, mut g: impl FnMut() -> u8) -> Vec<u8> {
+        let mut c = (ch as u16).to_be_bytes().to_vec();
+        c.extend(comm.to_be_bytes());
+        c.extend(16u16.to_be_bytes());
+        c.extend([0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0]);
+        c.extend(b"ima4\0\0");
+        let mut ssnd = vec![0u8; 8];
+        ssnd.extend((0..pk * ch * IMA4_BLOCK).map(|_| g()));
+        let mut body = b"AIFC".to_vec();
+        body.extend(chunk(b"COMM", &c));
+        body.extend(chunk(b"SSND", &ssnd));
+        let mut file = b"FORM".to_vec();
+        file.extend((body.len() as u32).to_be_bytes());
+        file.extend(body);
+        file
+    }
+
+    /// One block by hand: predictor -256, step index 0; codes 7 (up 11, index +8), then 8 (down 1 at step 16 → 2).
+    #[test]
+    fn ima4_by_hand() {
+        let mut b = vec![0xff, 0x00];
+        b.extend([0x87u8; 32]);
+        let (mut o, mut st) = ([0f32; 64], (0, 0));
+        ima4_block(&b, &mut st, &mut o, 1);
+        // 7 at step 7: 0 + 7 + 3 + 1 = 11; then 8 at step 16 (index 8): -(16 >> 3) = -2
+        assert_eq!((o[0] * 32768.0, o[1] * 32768.0), (-245.0, -247.0));
+        // the next block's header (predictor 0, index 0) within 127 of a carried (100, 0): 100 stays, code 0 adds 0
+        let mut b = vec![0u8; IMA4_BLOCK];
+        st = (100, 0);
+        ima4_block(&b, &mut st, &mut o, 1);
+        assert_eq!(o[0] * 32768.0, 100.0);
+        // 128 off: the header wins
+        st = (128, 0);
+        ima4_block(&b, &mut st, &mut o, 1);
+        assert_eq!(o[0], 0.0);
+        b[1] = 1; // index 1 against a carried 0: the header wins
+        st = (100, 0);
+        ima4_block(&b, &mut st, &mut o, 1);
+        assert_eq!(o[0] * 32768.0, 1.0);
+    }
+
+    /// Stereo IMA4: COMM's packet count wins over a longer SSND, every seek lands on its frame with the same samples
+    /// as playing through, and truncated files neither panic nor play past their end.
+    #[test]
+    fn ima4_seek_and_cut() {
+        let mut s = 0x9e37_79b9u32;
+        let file = ima4_file(2, 7, 6, || { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s as u8 });
+        let p = std::env::temp_dir().join(format!("grovr_aiff_ima4_{}.aifc", std::process::id()));
+        std::fs::write(&p, &file).unwrap();
+        let (mut st, _) = open(&p, 0.0).unwrap();
+        let mut all = Vec::new();
+        while st.read(&mut all) {}
+        assert_eq!((all.len(), st.channels(), st.bits()), (6 * 64 * 2, 2, 0));
+        assert_eq!(probe(&p).unwrap().secs, 384.0 / 44100.0);
+        for at in [1u64, 63, 64, 65, 200, 383, 384] {
+            let (mut st, got) = open(&p, at as f64 / 44100.0).unwrap();
+            let mut v = Vec::new();
+            while st.read(&mut v) {}
+            assert_eq!((got, &v[..]), (at, &all[at as usize * 2..]));
+        }
+        for cut in 0..file.len() {
+            std::fs::write(&p, &file[..cut]).unwrap();
+            let _ = probe(&p);
+            if let Ok((mut st, _)) = open(&p, 0.0) { let mut v = Vec::new(); while st.read(&mut v) {} assert_eq!(&v[..], &all[..v.len()]); }
+        }
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
