@@ -1,7 +1,7 @@
 //! Tooltips: a small dark balloon, its tail pointing at what the pointer rests on, after it has rested there a
-//! moment (half a second; moving on to the next thing while one shows, a tenth of that, as Windows does). Every icon
-//! button says what it does and how it stands ("Repeat: all", "Volume 62%"), with its key when it has one; a title,
-//! name or album cut short with "…" shows in full.
+//! moment (half a second; moving on to the next thing while one shows, a tenth of that, as Windows does). Only two
+//! kinds of things have one: the play bar's icons, saying what they do and how they stand ("Repeat: all", "Volume
+//! 62%") with their key when they have one; and a title, name or album cut short with "…", shown in full.
 //!
 //! The balloon is the last thing a full frame draws. Its shape is kept as a picture of its own: the play bar,
 //! which redraws itself alone while music plays, puts back the part of it that falls on the bar (`bar_frame`), so
@@ -48,15 +48,8 @@ impl App {
             Click::Lyrics => "Lyrics".into(),
             Click::Queue => "Queue".into(),
             Click::EqPane => "Equalizer".into(),
-            Click::AppMenu => "Menu".into(),
-            Click::SearchClear => "Clear search (Esc)".into(),
-            Click::RecentDel(_) => "Remove from recent searches".into(),
-            Click::Goto => "Go to row (Ctrl+G)".into(),
-            Click::SideClose | Click::PanelClose => "Close".into(),
-            Click::PanelPlay(_) => "Play album".into(),
-            Click::ArtistPlay(_) => "Play artist".into(),
-            Click::GenrePlay(_) => "Play genre".into(),
-            _ => return None,
+            _ => return None, // only the play bar's icons: the rest say what they are on their own
+
         })
     }
 
@@ -66,11 +59,7 @@ impl App {
         if self.menu || self.ctx.is_some() || self.tags.is_some() || self.sug_visible() || self.drag.is_some() { return None; }
         let inside = |r: &(f32, f32, f32, f32)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3;
         let mid = |r: (f32, f32, f32, f32)| r.0 + r.2 / 2.0;
-        if let Some(h) = self.win_button(x, y) {
-            let (t, i) = match h { Hot::Min => ("Minimize", 3.0), Hot::Max => (if unsafe { IsZoomed(self.hwnd).as_bool() } { "Restore down" } else { "Maximize" }, 2.0), _ => ("Close", 1.0) };
-            let r = (self.w - 46.0 * i, 0.0, 46.0, TOP);
-            return Some((t.into(), r, mid(r)));
-        }
+        if self.win_button(x, y).is_some() { return None; }
         // the topmost control under the pointer: the bars, panes and menus, then the page under them
         let top = self.hits.iter().rev().find(|(r, _)| inside(r)).or_else(|| self.page_hits.iter().rev().find(|(r, _)| inside(r)));
         if let Some(&(r, c)) = top { if let Some(t) = self.tip_text(c) { return Some((t, r, mid(r))); } }
