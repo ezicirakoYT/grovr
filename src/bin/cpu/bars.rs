@@ -91,6 +91,8 @@ impl App {
 
     /// Just the play bar: what changes while music plays (redrawn alone 4× a second).
     pub(crate) unsafe fn render_bar(&mut self) {
+        let bar_top = self.h - BAR;
+        self.cuts.retain(|(r, _)| r.1 < bar_top); // the bar's own cut lines are noted again as it draws them
         if IsIconic(self.hwnd).as_bool() { return; }
         let t0 = Instant::now();
         let s = self.s;

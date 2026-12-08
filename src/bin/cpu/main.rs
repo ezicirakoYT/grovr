@@ -35,6 +35,7 @@ mod watch;
 mod tagw;
 mod tagedit;
 mod discord;
+mod tip;
 use library::Library;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -875,6 +876,8 @@ struct App {
     stats: Option<Vec<u16>>, // RT_STATS=1 shows memory / CPU / frame times in the top bar (for measuring)
     cpu_last: (u64, Instant),
     pl: playlists::PlState, // the Playlists tab
+    tip: Option<tip::Tip>, tip_pt: (f32, f32), tip_gone: Option<Instant>, // the tooltip on show, where the pointer rests, when the last one went
+    cuts: Vec<((f32, f32, f32, f32), Vec<u16>)>, page_cuts: Vec<((f32, f32, f32, f32), Vec<u16>)>, // lines drawn cut short (their boxes), for tooltips
     discord: discord::Presence, discord_sent: Option<Option<(u64, i64)>>, // Discord's status, and what it was last told (track, start ms)
 }
 
@@ -938,6 +941,7 @@ impl App {
             full_ms: 0.0, prof: Vec::new(), bar_ms: 0.0, stats: env("RT_STATS").map(|_| Vec::new()), cpu_last: (cpu_time(), Instant::now()),
             pl: playlists::PlState::new(),
             discord: discord::Presence::default(), discord_sent: None,
+            tip: None, tip_pt: (-1.0, -1.0), tip_gone: None, cuts: Vec::new(), page_cuts: Vec::new(),
         };
         if let Some(q) = env("RT_QUERY") {
             app.query = w16(&q); app.caret = app.query.len();
@@ -1385,6 +1389,7 @@ impl App {
     }
     /// Draw a layer's text (cached, or straight mid-drag) and empty the list.
     unsafe fn flush(&mut self, texts: &mut Vec<Text>) {
+        self.note_cuts(texts);
         if self.live { self.draw_texts(texts); } else { self.draw_texts_cached(texts); }
         texts.clear();
     }
@@ -1470,6 +1475,7 @@ impl App {
         self.sprite_gen = self.sprite_gen.wrapping_add(1);
         self.full_gen = self.sprite_gen;
         self.hits.clear();
+        self.cuts.clear();
         self.measure_top();
         let mut prof: Vec<(&'static str, f32)> = Vec::new();
         let mut tk = Instant::now();
@@ -1492,6 +1498,7 @@ impl App {
         if self.menu { self.draw_menu(&mut texts); self.flush(&mut texts); }
         if self.ctx.is_some() { self.draw_ctx(&mut texts); self.flush(&mut texts); }
         if self.tags.is_some() { self.draw_tags(&mut texts); self.flush(&mut texts); }
+        if self.tip.is_some() { self.draw_tip(0.0); }
         self.forget(false);
         prof.push(("rest", tk.elapsed().as_secs_f32() * 1000.0));
         self.prof = prof;
@@ -1504,6 +1511,7 @@ impl App {
     /// The page layer alone (its hits are kept apart, so a scroll can redraw just this): content, scrollbars.
     unsafe fn draw_page(&mut self) {
         self.page_hits.clear();
+        self.page_cuts.clear();
         self.scrollers.retain(|s| s.region == Region::Side);
         self.prefetch.clear();
         self.paging = true;
@@ -1523,7 +1531,9 @@ impl App {
     /// untouched either way. Returns the pixels to repaint.
     unsafe fn render_scroll(&mut self) -> RECT {
         if IsIconic(self.hwnd).as_bool() { return RECT::default(); }
-        if self.sug_visible() || self.tags.is_some() { let _ = self.render(); return RECT { left: 0, top: 0, right: self.canvas.w as i32, bottom: self.canvas.h as i32 }; }
+        // a tooltip would move with the page: it goes, and the frame is drawn whole
+        let had_tip = self.tip.take().is_some();
+        if had_tip || self.sug_visible() || self.tags.is_some() { let _ = self.render(); return RECT { left: 0, top: 0, right: self.canvas.w as i32, bottom: self.canvas.h as i32 }; }
         let t0 = Instant::now();
         self.frame = self.frame.wrapping_add(1);
         self.sprite_gen = self.sprite_gen.wrapping_add(1);
@@ -1634,7 +1644,9 @@ impl App {
         let keep = (self.tab, self.pos, self.target, take(&mut self.hits), take(&mut self.page_hits), take(&mut self.scrollers), take(&mut self.prefetch), self.prefetch_px,
             self.drawn, take(&mut self.under), take(&mut self.tab_x), self.head_w, self.brand_w, self.hero.take(), self.panel_bg.take());
         self.tab = i;
+        let cuts = (take(&mut self.cuts), take(&mut self.page_cuts));
         let _ = self.render();
+        (self.cuts, self.page_cuts) = cuts;
         (self.tab, self.pos, self.target, self.hits, self.page_hits, self.scrollers, self.prefetch, self.prefetch_px, self.drawn, self.under, self.tab_x, self.head_w, self.brand_w) =
             (keep.0, keep.1, keep.2, keep.3, keep.4, keep.5, keep.6, keep.7, keep.8, keep.9, keep.10, keep.11, keep.12);
         // the page on show keeps its own header band and panel surface (single slots: the warmed tab's are dropped)
@@ -2569,14 +2581,15 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     let (dx, dy) = (x as f32 / a.s, y as f32 / a.s);
                     let Some(d) = a.drag else {
                         let hot = a.hover(dx, dy);
-                        return if hot != a.hot { a.hot = hot; Paint::Redraw } else { Paint::Nothing };
+                        let tip_gone = a.tip_move(dx, dy);
+                        return if hot != a.hot { a.hot = hot; Paint::Redraw } else if tip_gone { Paint::All } else { Paint::Nothing };
                     };
                     let t = Instant::now();
                     if a.drag_log.3.is_none() { a.drag_log = (0, 0, 0.0, Some(t)); }
                     a.drag_to(dx, dy);
                     let p = match d {
                         Drag::Thumb(r, _) if r != Region::Side => Paint::Area(a.render_scroll()), // the page area only
-                        Drag::Seek | Drag::Vol => { a.sync_audio(); a.render_bar(); Paint::Area(a.bar_rect()) } // the play bar only
+                        Drag::Seek | Drag::Vol => { a.sync_audio(); a.bar_frame(); Paint::Area(a.bar_rect()) } // the play bar only
                         _ => { let _ = a.render(); Paint::All }
                     };
                     let ms = t.elapsed().as_secs_f32() * 1000.0;
@@ -2592,12 +2605,13 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             0x02A3 => { // WM_MOUSELEAVE
-                let changed = with_app(|a| { a.tracking = false; if a.hot != Hot::None && a.drag.is_none() { a.hot = Hot::None; true } else { false } });
+                let changed = with_app(|a| { a.tracking = false; let gone = a.tip_hide(); if a.hot != Hot::None && a.drag.is_none() { a.hot = Hot::None; true } else { if gone { repaint(hwnd); } false } });
                 redraw(hwnd, changed);
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = xy(lp);
+                if with_app(|a| a.tip_hide()) == Some(true) { repaint(hwnd); }
                 SetCapture(hwnd);
                 let changed = with_app(|a| a.press(x as f32 / a.s, y as f32 / a.s));
                 redraw(hwnd, changed);
@@ -2664,6 +2678,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
+                if with_app(|a| a.tip_hide()) == Some(true) { repaint(hwnd); } // it would scroll with the page
                 if with_app(|a| if a.sug_visible() { a.sb.shut = true; let _ = a.render(); true } else { a.tags.is_some() }) == Some(true) { repaint(hwnd); return LRESULT(0); } // (the tag editor: the page stays put under it)
                 let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32;
                 let mut p = POINT { x: xy(lp).0, y: xy(lp).1 };
@@ -2692,6 +2707,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if with_app(|a| a.tip_hide()) == Some(true) { repaint(hwnd); }
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 let changed = with_app(|a| a.key(wp.0 as u16, ctrl));
                 if changed == Some(true) { with_app(|a| { if a.focus { SetTimer(hwnd, 5, 530, None); } }); }
@@ -2723,11 +2739,12 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                             let changed = a.tick();
                             a.presence_sync();
                             let lyr = a.pane == Some(Pane::Lyrics) && a.lyric_index() != a.lyric_line;
-                            if changed || lyr { let _ = a.render(); None } else { a.render_bar(); Some(a.bar_rect()) }
+                            if changed || lyr { let _ = a.render(); None } else { a.bar_frame(); Some(a.bar_rect()) }
                         });
                         match r { Some(Some(r)) => { let _ = InvalidateRect(hwnd, Some(&r), false); } _ => repaint(hwnd) }
                     }
                     12 => { let _ = KillTimer(hwnd, 12); with_app(|a| a.start_scan()); }
+                    tip::TIP_TIMER => { if with_app(|a| a.tip_fire()) == Some(true) { repaint(hwnd); } }
                     9 => {
                         // a scan's progress in the settings window, and on the welcome screen of an empty library
                         if with_app(|a| { a.render_settings(); a.lib.n_tracks == 0 && { let _ = a.render(); true } }) == Some(true) { repaint(hwnd); }
@@ -2739,7 +2756,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     }
                     10 => {
                         // a too-long title sliding: only the play bar
-                        let r = with_app(|a| { a.render_bar(); a.bar_rect() });
+                        let r = with_app(|a| { a.bar_frame(); a.bar_rect() });
                         if let Some(r) = r { let _ = InvalidateRect(hwnd, Some(&r), false); }
                     }
                     8 => {
@@ -2804,6 +2821,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             0x0205 => { // WM_RBUTTONUP: the right-click menu for rows and covers
+                if with_app(|a| a.tip_hide()) == Some(true) { repaint(hwnd); }
                 let (x, y) = xy(lp);
                 let changed = with_app(|a| a.open_ctx(x as f32 / a.s, y as f32 / a.s));
                 redraw(hwnd, changed);
@@ -2949,6 +2967,20 @@ fn main() -> Result<()> {
             // RT_SEL=<row>,<row>.. chooses Tracks-page rows; RT_CTX=x,y right-clicks there (DIPs) — for looking at both
             if let Ok(v) = std::env::var("RT_SEL") { for r in v.split(',').filter_map(|x| x.parse::<u64>().ok()) { if let Some(&t) = app.lib.ids(library::List::Tracks, r, r + 1).first() { app.selected.insert(t); } } let _ = app.render(); }
             if let Some((x, y)) = std::env::var("RT_CTX").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))) { app.open_ctx(x, y); app.hot = Hot::Ctx(1); let _ = app.render(); }
+            // RT_TIP=x,y (DIPs): the pointer rests there: its tooltip, then the play bar's own redraw over it, checked
+            // against a full frame (the bar must put the tooltip back, not paint over it)
+            if let Some((x, y)) = std::env::var("RT_TIP").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))) {
+                app.tracking = true;
+                let _ = app.tip_move(x, y);
+                let shown = app.tip_fire();
+                println!("  tip at {x},{y}: {}", app.tip.as_ref().map_or("(none)".to_string(), |t| format!("{:?}", t.text)));
+                if shown {
+                    let full = app.canvas.bytes().to_vec();
+                    for _ in 0..5 { app.bar_frame(); }
+                    let n = app.canvas.bytes().iter().zip(&full).filter(|(a, b)| a != b).count();
+                    println!("  5 play-bar redraws vs the full frame: {n} bytes differ");
+                }
+            }
             // RT_SETBODY=<scroll DIPs>: the settings window's contents drawn over the frame instead (its own window isn't captured)
             if let Some(sc) = std::env::var("RT_SETBODY").ok().and_then(|v| v.parse::<f32>().ok()) {
                 let (w, h) = (app.canvas.w as f32, app.canvas.h as f32);

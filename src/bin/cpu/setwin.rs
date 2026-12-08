@@ -63,6 +63,7 @@ impl App {
         std::mem::swap(&mut self.canvas, &mut sw.canvas);
         let (w0, h0, s0) = (self.w, self.h, self.s);
         let hits0 = std::mem::take(&mut self.hits);
+        let cuts0 = std::mem::take(&mut self.cuts); // the settings' lines aren't the window's
         let (strip0, clip0, paging0) = (self.strip.take(), self.text_clip.take(), self.paging);
         self.paging = false;
         self.s = sw.s;
@@ -81,6 +82,7 @@ impl App {
         std::mem::swap(&mut self.canvas, &mut sw.canvas);
         (self.w, self.h, self.s) = (w0, h0, s0);
         self.hits = hits0;
+        self.cuts = cuts0;
         (self.strip, self.text_clip, self.paging) = (strip0, clip0, paging0);
         let _ = InvalidateRect(sw.hwnd, None, false);
         self.setwin = Some(sw);
