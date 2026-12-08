@@ -19,7 +19,7 @@ pub fn circle(cx: f32, cy: f32, r: f32, w: Option<f32>, vb: f32) -> Icon {
 pub struct Icons {
     pub prev: Icon, pub next: Icon, pub pause: Icon, pub play: Icon,
     pub shuffle: Icon, pub repeat: Icon, pub speaker: Icon, pub lyrics: Icon, pub queue: Icon, pub eq: Icon,
-    pub heart: Icon, pub star_full: Icon, pub star_empty: Icon, pub search: Icon, pub chevron: Icon,
+    pub heart: Icon, pub star_full: Icon, pub star_empty: Icon, pub search: Icon, pub chevron: Icon, pub check: Icon,
     // album panel (mockup: PBTN, SPK, PAUSED, the close ×) and the grid's now-playing marker (PLAYING)
     pub play_fill: Icon, pub pause_fill: Icon, pub speaker_fill: Icon, pub paused_small: Icon, pub close: Icon,
     // a loved track's heart, the placeholder for albums without art, the side pane's ×
@@ -46,6 +46,7 @@ pub fn icons() -> Icons {
         star_empty: stroke(STAR, 1.5, 24.0),
         search: circle(8.0, 8.0, 5.25, Some(1.6), 18.0).with(stroke("M12 12l3.5 3.5", 1.6, 18.0)),
         chevron: stroke("M2 3.5l3 3 3-3", 1.3, 10.0),
+        check: stroke("M2.5 6.4l2.4 2.4 4.6-5.2", 1.3, 12.0),
         play_fill: fill("M7 4.8v14.4l12-7.2z", 24.0),
         pause_fill: fill("M7 4.5h2a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1zM15 4.5h2a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1z", 24.0),
         speaker_fill: fill("M4 9.5v5h3.2L12 18.5v-13L7.2 9.5z", 24.0).with(stroke("M15.5 9a4 4 0 0 1 0 6", 1.8, 24.0)),

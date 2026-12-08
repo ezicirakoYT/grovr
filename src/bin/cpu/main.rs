@@ -95,6 +95,7 @@ const COL_GAP: f32 = 28.0;
 const ROW_MAX: f32 = 560.0; // a track row's widest (a short album's single column shows whole titles)
 const SORTS: [&str; 4] = ["Artist", "Title", "Year", "Recently added"];
 const REPLAY: [&str; 3] = ["Off", "Track", "Album"];
+const BACKGROUNDS: [&str; 3] = ["Faceted", "Plain", "Picture"];
 const MENU: [(&str, &str); 4] = [("Equalizer", ""), ("Settings", "Ctrl+,"), ("Keyboard shortcuts", ""), ("About", "")];
 
 thread_local! {
@@ -669,7 +670,7 @@ fn blit(dst: &mut [u8], dw: i32, dh: i32, src: &ts::Pixmap, x: i32, y: i32, y0: 
 // ---------- state
 
 #[derive(Clone, Copy, PartialEq)]
-enum Hot { None, Min, Max, Close, Menu(usize), Ctx(usize), Sug(usize) }
+enum Hot { None, Min, Max, Close, Menu(usize), Ctx(usize), Sug(usize), Drop(usize) }
 
 /// Areas that scroll on their own.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -691,7 +692,7 @@ enum Click {
     TagField(u8), TagCover(u8), TagSave, TagCancel, // the tag editor's field, cover buttons (0 change, 1 remove), Save, Cancel // the search box's ×, a suggestion, a recent search's ×, the suggestions' surface
     // Tile: an album and its rank in the grid's list
     Tile(u64, u64), PanelClose, PanelPlay(u64), Track(u64, u64, u8), ArtistRow(u64), ArtistPlay(u64),
-    SideClose, Toggle(u8), Pick(u8), EqOn, CtxItem(usize), AddFolder, RemoveFolder(u8), Rescan, ChooseBg, EqReset, EqBand(u8), QueueRow(u64), Goto, Folder(u64), Lyric(u32),
+    SideClose, Toggle(u8), Pick(u8), DropItem(u8), EqOn, CtxItem(usize), AddFolder, RemoveFolder(u8), Rescan, ChooseBg, EqReset, EqBand(u8), QueueRow(u64), Goto, Folder(u64), Lyric(u32),
     Prev, PlayPause, Next, Heart, Star(u8), Seek, Vol, Mute, Shuffle, Repeat, Lyrics, Queue, EqPane,
     Thumb(Region),
     Pl(playlists::PlClick), // the Playlists tab's list and header
@@ -789,6 +790,7 @@ struct App {
     small: HashMap<u64, ts::Pixmap>, // an album's cover at 8×8 (its panel's surface is made from it)
     warm: Option<Vec<usize>>, // the tabs the launch warm-up (timer 8) has still to draw, last first
     widths: RefCell<HashMap<(Vec<u16>, usize), f32>>, // text_w's answers (DIPs; the same at any scale)
+    caps: RefCell<HashMap<usize, f32>>, // cap_mid's answers, per font
     icon_sprites: RefCell<HashMap<(usize, u32, u32), ts::Pixmap>>,
     shape_sprites: RefCell<HashMap<(u32, u32, u32, u8), ts::Pixmap>>, // row backgrounds (size, colour, alpha) // page icons, rendered once per icon, colour and size
     strip_pad: i32, // pixels shapes may rasterize past the strip (put back afterwards), so its edges cut nothing
@@ -847,6 +849,7 @@ struct App {
     setwin: Option<setwin::SetWin>, scan_prog: Option<std::sync::Arc<scan::Progress>>, scan_msg: String,
     bg_img: Option<(String, u32, u32, Vec<u32>)>, // the background picture at the frame's size, dimmed: (file, w, h, pixels)
     selected: HashSet<u64>, anchor: Option<(u8, u64)>, ctx: Option<CtxMenu>,
+    drop: Option<side::DropList>, // an open dropdown (Sort, or one of Settings' choices)
     sel_albums: HashMap<u64, u64>, album_anchor: Option<u64>, album_list: Option<library::List>, dbl_tile: bool, // chosen albums (album → rank), the Shift anchor, the grid's list
     au: audio::Engine, gen: u32, au_started: bool, next_q: Option<u64>, errs: u32, synced: Option<(f32, bool, [i8; 10], usize, bool, Option<String>, bool)>,
     shuffle: bool, repeat: u8, vol: f32, muted: bool,
@@ -920,14 +923,14 @@ impl App {
         let env = |k: &str| std::env::var(k).ok();
         let mut app = App {
             ic: icons::icons(), hwnd, s, w: pw as f32 / s, h: ph as f32 / s, dw, wic, canvas, scratch, sprites: HashMap::new(), sprite_gen: 0, gamma, fonts, facets: Vec::new(), facets_w: 0.0, icon: Vec::new(), brand_w: 0.0,
-            lib, tiles: HashMap::new(), thumbs: HashMap::new(), frame: 0, prefetch: Vec::new(), prefetch_px: 0, playing_px: None, art_job: Default::default(), art_req: (u64::MAX, 0), panel_bg: None, hero: None, bg_grey: None, strip: None, warm: None, text_pool: None, widths: RefCell::default(), pool: None, hue: HashMap::new(), backdrop: None, small: HashMap::new(), icon_sprites: RefCell::default(), shape_sprites: RefCell::default(), strip_pad: 0, text_clip: None, text_clip_x: None, marquee: (u64::MAX, Instant::now()), under: Vec::new(), drawn: None,
+            lib, tiles: HashMap::new(), thumbs: HashMap::new(), frame: 0, prefetch: Vec::new(), prefetch_px: 0, playing_px: None, art_job: Default::default(), art_req: (u64::MAX, 0), panel_bg: None, hero: None, bg_grey: None, strip: None, warm: None, text_pool: None, widths: RefCell::default(), caps: RefCell::default(), pool: None, hue: HashMap::new(), backdrop: None, small: HashMap::new(), icon_sprites: RefCell::default(), shape_sprites: RefCell::default(), strip_pad: 0, text_clip: None, text_clip_x: None, marquee: (u64::MAX, Instant::now()), under: Vec::new(), drawn: None,
             tab: env("RT_TAB").and_then(|v| v.parse().ok()).unwrap_or(0), sort: 0, open: env("RT_OPEN").and_then(|v| v.parse().ok()).or(if bench { Some(alb) } else { None }), reveal: true, show_panel: false, tile_hold: None,
             art_sel: None, gen_sel: env("RT_GENRE").and_then(|v| v.parse().ok()), art_alb: env("RT_ARTALB").and_then(|v| v.parse().ok()), folder: env("RT_FOLDER").and_then(|v| v.parse().ok()).unwrap_or(0), list_reveal: true, pos: [0; 4], target: [0; 4], anim_t: Instant::now(), scrollers: Vec::new(), goto: None, goto_row: None,
             query: Vec::new(), sq: library::Query::default(), caret: 0, focus: false, caret_on: true, sb: searchbox::SearchState::new(),
             pane: match env("RT_PANE").as_deref() { Some("lyrics") => Some(Pane::Lyrics), Some("queue") => Some(Pane::Queue), Some("eq") => Some(Pane::Eq), Some("keys") => Some(Pane::Keys), Some("about") => Some(Pane::About), _ => None },
             menu: env("RT_MENU").is_some(),
             queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, pending_open: Vec::new(), scan_again: false, out_drag: None, card_art: None, win_title: u64::MAX,
-            tick_ms: 250, lyr: LyrAnim::default(), artist_style: match env("RT_ARTIST").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, top_style: match env("RT_TOPBAR").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, tab_style: match env("RT_TABS").as_deref() { Some("b") => 1, Some("c") => 2, Some("d") => 3, _ => 0 }, bar_style: match env("RT_PLAYBAR").as_deref() { Some("a") => 0, Some("c") => 2, _ => 1 }, wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
+            tick_ms: 250, lyr: LyrAnim::default(), artist_style: match env("RT_ARTIST").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, top_style: match env("RT_TOPBAR").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, tab_style: match env("RT_TABS").as_deref() { Some("b") => 1, Some("c") => 2, Some("d") => 3, _ => 0 }, bar_style: match env("RT_PLAYBAR").as_deref() { Some("a") => 0, Some("c") => 2, _ => 1 }, wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
             au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
             eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new() },
             rng: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)) | 1,
@@ -1120,6 +1123,11 @@ impl App {
     fn content_w(&self) -> f32 { self.w - if self.pane.is_some() { SIDE_W } else { 0.0 } }
     fn cur(&self) -> u64 { self.queue.get(self.qi).unwrap_or(0) }
     fn cur_album(&self) -> u64 { self.lib.track(self.cur()).album }
+    /// The playing track is on one of an artist's albums / of a genre's (its play button pauses and resumes then).
+    fn artist_here(&self, a: u64) -> bool { self.lib.rank(library::List::ArtistAlbums(a), self.cur_album()).is_some() }
+    fn genre_here(&self, g: u64) -> bool { self.lib.rank(library::List::GenreAlbums(g), self.cur_album()).is_some() }
+    /// A dropdown is open in this window (not the settings window's).
+    fn main_drop(&self) -> bool { self.drop.as_ref().is_some_and(|d| !d.settings) }
     fn cur_secs(&self) -> f32 { self.lib.track(self.cur()).secs }
 
     /// Covers in the grid: decoded at the exact tile size (or kept as they are mid-drag, drawn scaled).
@@ -1360,6 +1368,15 @@ impl App {
         let _ = lay.GetMetrics(&mut m);
         m.widthIncludingTrailingWhitespace
     }
+    /// How far below a single line's box centre the middle of its capitals sits (DIPs): where an icon beside the text
+    /// centres (the box's own centre is the line's, ascent and descent included, so a little above the letters).
+    unsafe fn cap_mid(&self, font: usize) -> f32 {
+        if let Some(&v) = self.caps.borrow().get(&font) { return v; }
+        // the ink of an "H" against its box: how far it stops short of the top and of the bottom
+        let v = self.dw.CreateTextLayout(&w16("H"), &self.fonts[font].left, 400.0, 100.0).ok().and_then(|l| l.GetOverhangMetrics().ok()).map_or(0.0, |o| (o.bottom - o.top) / 2.0);
+        self.caps.borrow_mut().insert(font, v);
+        v
+    }
     /// Height of wrapped text (lyrics, the artist's bio) laid out in `width`.
     unsafe fn text_h(&self, s: &[u16], font: usize, width: f32) -> f32 {
         let Ok(lay) = self.dw.CreateTextLayout(s, &self.fonts[font].left, width.max(1.0), 4000.0) else { return 0.0 };
@@ -1487,6 +1504,7 @@ impl App {
         self.draw_suggest(&mut texts); self.flush(&mut texts);
         if self.menu { self.draw_menu(&mut texts); self.flush(&mut texts); }
         if self.ctx.is_some() { self.draw_ctx(&mut texts); self.flush(&mut texts); }
+        if self.main_drop() { self.draw_drop(&mut texts); self.flush(&mut texts); }
         if self.tags.is_some() { self.draw_tags(&mut texts); self.flush(&mut texts); }
         self.forget(false);
         prof.push(("rest", tk.elapsed().as_secs_f32() * 1000.0));
@@ -1519,7 +1537,8 @@ impl App {
     /// untouched either way. Returns the pixels to repaint.
     unsafe fn render_scroll(&mut self) -> RECT {
         if IsIconic(self.hwnd).as_bool() { return RECT::default(); }
-        if self.sug_visible() || self.tags.is_some() { let _ = self.render(); return RECT { left: 0, top: 0, right: self.canvas.w as i32, bottom: self.canvas.h as i32 }; }
+        // (an open dropdown lies over the page: moving the page's pixels would take it along)
+        if self.sug_visible() || self.tags.is_some() || self.main_drop() { let _ = self.render(); return RECT { left: 0, top: 0, right: self.canvas.w as i32, bottom: self.canvas.h as i32 }; }
         let t0 = Instant::now();
         self.frame = self.frame.wrapping_add(1);
         self.sprite_gen = self.sprite_gen.wrapping_add(1);
@@ -2031,6 +2050,14 @@ impl App {
 
     /// A single click (mouse up on the same target). Returns true when the frame must be redrawn.
     fn click(&mut self, c: Click) -> bool {
+        // an open dropdown takes the click: a choice, or anywhere else (its own button too) closes it. One open in the
+        // settings window just closes, and the click goes on
+        if let Some(d) = &self.drop {
+            if d.settings { self.drop = None; unsafe { self.render_settings(); } } else {
+                if let Click::DropItem(i) = c { self.drop_pick(i as usize); } else { self.drop = None; self.hot = Hot::None; }
+                return true;
+            }
+        }
         if self.menu && !matches!(c, Click::MenuItem(_) | Click::AppMenu) { self.menu = false; return true; }
         if self.ctx.is_some() && !matches!(c, Click::CtxItem(_)) { self.ctx = None; return true; }
         match c {
@@ -2051,8 +2078,8 @@ impl App {
                 if k == 1 { self.open_settings(); } else { self.pane = Some(match k { 0 => Pane::Eq, 2 => Pane::Keys, _ => Pane::About }); self.jump(Region::Side, 0); }
             }
             Click::Tab(i) => self.select_tab(i),
-            Click::Sort => { self.sort = (self.sort + 1) % SORTS.len(); self.apply_query(); self.jump(Region::Main, 0); }
-            Click::Search | Click::SugPanel => {}
+            Click::Sort => self.open_drop(Click::Sort, SORTS.iter().map(|s| s.to_string()).collect(), Vec::new(), self.sort, false),
+            Click::Search | Click::SugPanel | Click::DropItem(_) => {}
             Click::AddFolder => { self.pick_folder = true; }
             Click::UseMusic => { if let Some(m) = music_folder() { self.add_folder(m.to_string_lossy().into_owned()); self.save_session(); } }
             Click::SearchClear => { self.q_clear(); self.focus = true; self.sug_refresh(); }
@@ -2078,21 +2105,22 @@ impl App {
                 if self.cur_album() == a { self.toggle_play(); } else { let t = self.lib.album_tracks(a); self.play_list(t, 0); }
             }
             Click::GenreRow(g) => { if self.gen_sel != Some(g) { self.art_alb = None; self.jump(Region::Detail, 0); } self.gen_sel = Some(g); }
-            Click::GenrePlay(g) => { let t = self.lib.genre_tracks(g); self.play_list(t, 0); }
+            // a genre's or an artist's play: pause / resume while one of theirs is the playing track (as an album's
+            // does), else their tracks from the start
+            Click::GenrePlay(g) => {
+                if self.genre_here(g) { self.toggle_play(); } else { let t = self.lib.genre_tracks(g); self.play_list(t, 0); }
+            }
             Click::ArtistRow(i) => { if self.art_sel != Some(i) { self.art_alb = None; self.jump(Region::Detail, 0); } self.art_sel = Some(i); }
             Click::ArtistPlay(i) => {
-                let n = self.lib.count(library::List::ArtistAlbums(i));
-                let ids: Vec<u64> = self.lib.ids(library::List::ArtistAlbums(i), 0, n).into_iter().flat_map(|a| self.lib.album_tracks(a)).collect();
-                self.play_list(ids, 0);
+                if self.artist_here(i) { self.toggle_play(); } else {
+                    let n = self.lib.count(library::List::ArtistAlbums(i));
+                    let ids: Vec<u64> = self.lib.ids(library::List::ArtistAlbums(i), 0, n).into_iter().flat_map(|a| self.lib.album_tracks(a)).collect();
+                    self.play_list(ids, 0);
+                }
             }
             Click::SideClose => self.pane = None,
             Click::Toggle(k) => { let p = &mut self.prefs; match k { 0 => p.gapless ^= true, 2 => p.exclusive ^= true, _ => {} } }
-            Click::Pick(k) => { if k == 0 { self.prefs.replay = (self.prefs.replay + 1) % REPLAY.len() } else {
-                // the next device in the list, then back to the system default
-                let ids: Vec<String> = self.au.sh.devices.lock().unwrap().iter().map(|d| d.0.clone()).collect();
-                let i = self.prefs.device.as_ref().and_then(|d| ids.iter().position(|x| x == d)).map_or(0, |i| i + 1);
-                self.prefs.device = ids.get(i).cloned();
-            } }
+            Click::Pick(k) => self.open_pick(k),
             Click::EqOn => self.eq_on ^= true,
             Click::EqReset => self.eq = [0; 10],
             Click::Prev => self.prev(),
@@ -2176,6 +2204,7 @@ impl App {
     }
     /// Right-click: on a row (choosing it first unless it's already among the chosen) or on a cover.
     fn open_ctx(&mut self, x: f32, y: f32) -> bool {
+        if self.main_drop() { self.drop = None; self.hot = Hot::None; return true; }
         if self.menu { self.menu = false; }
         let (tracks, album, whole) = match self.click_at(x, y) {
             Some(Click::Track(t, i, list)) => {
@@ -2222,7 +2251,7 @@ impl App {
                 self.dj_fill();
             }
             Act::Folder => {
-                if let Some(&t) = m.tracks.first() { let _ = std::process::Command::new("explorer").arg(format!("/select,{}", crate::dec::split_sub(&self.lib.path(t)).0.display())).spawn(); }
+                if let Some(&t) = m.tracks.first() { drag::reveal(&crate::dec::split_sub(&self.lib.path(t)).0); }
             }
         }
     }
@@ -2312,6 +2341,8 @@ impl App {
     fn key(&mut self, vk: u16, ctrl: bool) -> bool {
         // the tag editor's fields take the keys while it's open (and the search box isn't)
         if self.tags.is_some() { return self.tag_key(VIRTUAL_KEY(vk), ctrl) || true; } // the card is modal
+        // an open dropdown takes the arrows, Home / End, Enter, Space, Esc and Tab; any other key closes it and goes on
+        if self.main_drop() { if self.drop_key(vk).is_some() { return true; } self.drop = None; self.hot = Hot::None; }
         if let Some(r) = self.pl_key(vk, ctrl) { return r; }
         let k = VIRTUAL_KEY(vk);
         if ctrl && k == VK_G && self.tab != 2 { self.goto = Some(Vec::new()); self.focus = false; return true; }
@@ -2641,7 +2672,9 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
-                if with_app(|a| if a.sug_visible() { a.sb.shut = true; let _ = a.render(); true } else { a.tags.is_some() }) == Some(true) { repaint(hwnd); return LRESULT(0); } // (the tag editor: the page stays put under it)
+                // the wheel closes an open dropdown (or the suggestions) and scrolls nothing; the tag editor keeps the page
+                // put under it
+                if with_app(|a| if a.sug_visible() { a.sb.shut = true; let _ = a.render(); true } else if a.main_drop() { a.drop = None; a.hot = Hot::None; let _ = a.render(); true } else { a.tags.is_some() }) == Some(true) { repaint(hwnd); return LRESULT(0); }
                 let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32;
                 let mut p = POINT { x: xy(lp).0, y: xy(lp).1 };
                 let _ = ScreenToClient(hwnd, &mut p);
@@ -2722,7 +2755,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         // shortly after launch: each other tab drawn once offscreen (what's on screen is put back), so the
                         // first visit to a tab is as quick as later ones. One tab per tick: input waits for one at most
                         let more = with_app(|a| {
-                            if a.menu { a.warm = Some(Vec::new()); return false; }
+                            if a.menu || a.main_drop() { a.warm = Some(Vec::new()); return false; }
                             let w = a.warm.get_or_insert_with(|| (0..=playlists::TAB).rev().filter(|&i| i != a.tab).collect());
                             let Some(i) = w.pop() else { return false };
                             let more = !w.is_empty();
@@ -2778,6 +2811,10 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let r = &*(lp.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, HWND::default(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 return LRESULT(0);
+            }
+            // the window losing the focus closes an open dropdown (going on to DefWindowProc)
+            WM_ACTIVATE if wp.0 & 0xffff == 0 => {
+                if with_app(|a| a.main_drop() && { a.drop = None; a.hot = Hot::None; let _ = a.render(); true }) == Some(true) { repaint(hwnd); }
             }
             0x0205 => { // WM_RBUTTONUP: the right-click menu for rows and covers
                 let (x, y) = xy(lp);
@@ -2925,6 +2962,8 @@ fn main() -> Result<()> {
             // RT_SEL=<row>,<row>.. chooses Tracks-page rows; RT_CTX=x,y right-clicks there (DIPs) — for looking at both
             if let Ok(v) = std::env::var("RT_SEL") { for r in v.split(',').filter_map(|x| x.parse::<u64>().ok()) { if let Some(&t) = app.lib.ids(library::List::Tracks, r, r + 1).first() { app.selected.insert(t); } } let _ = app.render(); }
             if let Some((x, y)) = std::env::var("RT_CTX").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))) { app.open_ctx(x, y); app.hot = Hot::Ctx(1); let _ = app.render(); }
+            // RT_DROP=1 opens the Sort dropdown (its second choice under the pointer)
+            if std::env::var("RT_DROP").is_ok() { app.click(Click::Sort); app.hot = Hot::Drop(1); let _ = app.render(); }
             if let Ok(f) = std::env::var("RT_SHOT") { let _ = std::fs::write(&f, app.canvas.bytes()); println!("  frame {}x{} -> {f}", app.canvas.w, app.canvas.h); }
             let t = Instant::now(); for _ in 0..n { app.render_bar(); } let bar = t.elapsed().as_secs_f32() * 1000.0 / n as f32;
             let (mut scroll, mut idle) = (0.0f32, 0.0f32);

@@ -270,7 +270,8 @@ impl App {
         }
         let cur = self.cur();
         let here = self.cur_album() == album;
-        let (bx, by) = (px + P_PAD_X + title_w + 12.0, py + P_PAD_TOP + 3.0);
+        // (centred on the title's capitals)
+        let (bx, by) = (px + P_PAD_X + title_w + 12.0, py + P_PAD_TOP + 12.0 + self.cap_mid(F_PANEL_TITLE) - 9.0);
         if meets(by, by + 18.0) {
             self.page_icon(if here && self.playing { &self.ic.pause_fill } else { &self.ic.play_fill }, bx, by, 18.0, ICON_STRONG);
             self.hit((bx - 3.0, by - 3.0, 24.0, 24.0), Click::PanelPlay(album));

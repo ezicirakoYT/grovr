@@ -129,8 +129,10 @@ impl App {
             let name = w16(&gr.name);
             let nw = self.text_w(&name, F_ARTIST).min(iw - 40.0);
             texts.push(Text { s: name, font: F_ARTIST, r: (ix, hy, ix + nw + 2.0, hy + 34.0), color: T1, right: false, spacing: false });
-            self.page_icon(&self.ic.play_fill, ix + nw + 12.0, hy + 8.0, 18.0, ICON_STRONG);
-            self.hit((ix + nw + 9.0, hy + 5.0, 24.0, 24.0), Click::GenrePlay(sel));
+            // play (pause while one of the genre's tracks plays), centred on the name's capitals
+            let iy = hy + 17.0 + self.cap_mid(F_ARTIST) - 9.0;
+            self.page_icon(if self.playing && self.genre_here(sel) { &self.ic.pause_fill } else { &self.ic.play_fill }, ix + nw + 12.0, iy, 18.0, ICON_STRONG);
+            self.hit((ix + nw + 9.0, iy - 3.0, 24.0, 24.0), Click::GenrePlay(sel));
         }
         if pv.inside(hy + 36.0, hy + 56.0) {
             texts.push(Text { s: w16(&format!("{} album{} \u{00b7} {} track{}", thousands(gr.n_albums), if gr.n_albums == 1 { "" } else { "s" }, thousands(gr.n_tracks), if gr.n_tracks == 1 { "" } else { "s" })), font: F_BODY, r: (ix, hy + 36.0, ix + iw, hy + 56.0), color: T2, right: false, spacing: false });
@@ -470,8 +472,10 @@ impl App {
         let by = hy + (HERO_H - block) / 2.0;
         if v.inside(by, by + 34.0) {
             texts.push(Text { s: name, font: F_ARTIST, r: (tx, by, tx + nw + 2.0, by + 34.0), color: T1, right: false, spacing: false });
-            self.icon(&self.ic.play_fill, tx + nw + 12.0, by + 8.0, 18.0, ICON_STRONG);
-            self.hit((tx + nw + 9.0, by + 5.0, 24.0, 24.0), Click::ArtistPlay(sel));
+            // play (pause while one of the artist's tracks plays), centred on the name's capitals
+            let iy = by + 17.0 + self.cap_mid(F_ARTIST) - 9.0;
+            self.icon(if self.playing && self.artist_here(sel) { &self.ic.pause_fill } else { &self.ic.play_fill }, tx + nw + 12.0, iy, 18.0, ICON_STRONG);
+            self.hit((tx + nw + 9.0, iy - 3.0, 24.0, 24.0), Click::ArtistPlay(sel));
         }
         let stats: Vec<String> = [format!("{} album{}", thousands(ar.n_albums), if ar.n_albums == 1 { "" } else { "s" }), format!("{} tracks", thousands(ar.n_tracks)), fmt_long(ar.secs as f32), ar.years.clone()]
             .into_iter().filter(|x| !x.is_empty()).collect();

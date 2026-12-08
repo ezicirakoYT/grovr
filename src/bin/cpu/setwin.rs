@@ -75,6 +75,7 @@ impl App {
         let (lx, rx) = (28.0, self.w - 28.0);
         let bottom = self.settings_body(&mut texts, lx, rx, 8.0 - sw.scroll);
         self.flush(&mut texts);
+        if self.drop.as_ref().is_some_and(|d| d.settings) { self.draw_drop(&mut texts); self.flush(&mut texts); }
         sw.content_h = bottom + sw.scroll + 24.0;
         sw.hits = std::mem::take(&mut self.hits);
         if sw.s != s0 { let _ = self.scratch.target.SetPixelsPerDip(s0); }
@@ -90,17 +91,19 @@ impl App {
     pub(crate) unsafe fn settings_click(&mut self, x: f32, y: f32) -> Option<SetAct> {
         let sw = self.setwin.as_ref()?;
         let c = sw.hits.iter().rev().find(|((l, t, w, h), _)| x >= *l && x < l + w && y >= *t && y < t + h).map(|(_, c)| *c)?;
-        let act = match c {
-            Click::AddFolder => Some(SetAct::PickFolder),
-            Click::ChooseBg => Some(SetAct::PickPicture),
-            Click::RemoveFolder(i) => { if (i as usize) < self.prefs.folders.len() && self.prefs.folders.len() > 1 { self.prefs.folders.remove(i as usize); self.start_scan(); self.watch_folders(); } Some(SetAct::Redraw) }
-            Click::Rescan => { self.start_scan(); Some(SetAct::Redraw) }
-            Click::Pick(2) => {
-                self.prefs.bg = (self.prefs.bg + 1) % 3;
-                if self.prefs.bg == 2 && self.prefs.bg_path.is_empty() { Some(SetAct::PickPicture) } else { Some(SetAct::Redraw) }
+        if self.drop.as_ref().is_some_and(|d| !d.settings) { self.drop = None; self.hot = Hot::None; } // the player's closes
+        let act = if self.drop.is_some() {
+            // a list is open: a choice is taken; anywhere else (its own control too) only closes it
+            match c { Click::DropItem(i) => self.drop_pick(i as usize), _ => { self.drop = None; None } }
+        } else {
+            match c {
+                Click::AddFolder => Some(SetAct::PickFolder),
+                Click::ChooseBg => Some(SetAct::PickPicture),
+                Click::RemoveFolder(i) => { if (i as usize) < self.prefs.folders.len() && self.prefs.folders.len() > 1 { self.prefs.folders.remove(i as usize); self.start_scan(); self.watch_folders(); } Some(SetAct::Redraw) }
+                Click::Rescan => { self.start_scan(); Some(SetAct::Redraw) }
+                Click::Block => None,
+                c => { self.click(c); Some(SetAct::Redraw) }
             }
-            Click::Block => None,
-            c => { self.click(c); Some(SetAct::Redraw) }
         };
         self.save_session();
         self.render_settings();
@@ -210,6 +213,21 @@ impl App {
 /// A picture file (the tag editor's cover), under its own title.
 pub unsafe fn pick_picture(owner: HWND, title: PCWSTR) -> Option<String> { pick_titled(owner, false, Some(title)) }
 pub unsafe fn pick_path(owner: HWND, folder: bool) -> Option<String> { pick_titled(owner, folder, None) }
+/// Opens what a click or key in the settings window asked for (a dialog runs its own message loop: the app is
+/// released while it's open).
+unsafe fn run_act(hwnd: HWND, act: Option<SetAct>) {
+    match act {
+        Some(SetAct::PickFolder) => { if let Some(p) = pick_path(hwnd, true) { with_app(|a| { a.add_folder(p); a.save_session(); a.render_settings(); }); } }
+        Some(SetAct::PickPicture) => {
+            let p = pick_path(hwnd, false);
+            with_app(|a| {
+                match p { Some(p) => { a.prefs.bg_path = p; a.prefs.bg = 2; a.bg_img = None; } None => { if a.prefs.bg_path.is_empty() { a.prefs.bg = 0; } } }
+                a.save_session(); a.render_settings(); let _ = a.render(); let _ = InvalidateRect(a.hwnd, None, false);
+            });
+        }
+        _ => {}
+    }
+}
 unsafe fn pick_titled(owner: HWND, folder: bool, title: Option<PCWSTR>) -> Option<String> {
     let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
     let mut o = d.GetOptions().ok()?;
@@ -265,30 +283,51 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             WM_LBUTTONUP => {
                 let (x, y) = xy(lp);
                 let act = with_app(|a| { let s = a.setwin.as_ref().map(|w| w.s).unwrap_or(1.0); a.settings_click(x / s, y / s) }).flatten();
-                // dialogs run their own message loop: opened here, with the app released
-                match act {
-                    Some(SetAct::PickFolder) => { if let Some(p) = pick_path(hwnd, true) { with_app(|a| { a.add_folder(p); a.save_session(); a.render_settings(); }); } }
-                    Some(SetAct::PickPicture) => {
-                        let p = pick_path(hwnd, false);
-                        with_app(|a| {
-                            match p { Some(p) => { a.prefs.bg_path = p; a.prefs.bg = 2; a.bg_img = None; } None => { if a.prefs.bg_path.is_empty() { a.prefs.bg = 0; } } }
-                            a.save_session(); a.render_settings(); let _ = a.render(); let _ = InvalidateRect(a.hwnd, None, false);
-                        });
-                    }
-                    _ => {}
-                }
+                run_act(hwnd, act);
                 return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                // an open dropdown lights the row under the pointer
+                let (x, y) = xy(lp);
+                with_app(|a| {
+                    let s = a.setwin.as_ref().map(|w| w.s).unwrap_or(1.0);
+                    let Some(d) = a.drop.as_ref().filter(|d| d.settings) else { return };
+                    let hot = a.drop_item_at(x / s, y / s);
+                    if hot != d.hot { if let Some(d) = &mut a.drop { d.hot = hot; } a.render_settings(); }
+                });
+                return LRESULT(0);
+            }
+            // the window losing the focus closes its open dropdown (going on to DefWindowProc)
+            WM_ACTIVATE if wp.0 & 0xffff == 0 => {
+                with_app(|a| { if a.drop.as_ref().is_some_and(|d| d.settings) { a.drop = None; a.render_settings(); } });
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32;
                 with_app(|a| {
+                    if a.drop.as_ref().is_some_and(|d| d.settings) { a.drop = None; } // the list doesn't scroll along
                     let h = a.setwin.as_ref().map(|w| w.canvas.h as f32 / w.s).unwrap_or(0.0);
                     if let Some(sw) = &mut a.setwin { sw.scroll = (sw.scroll - delta / 120.0 * 60.0).clamp(0.0, (sw.content_h - h).max(0.0)); }
                     a.render_settings();
                 });
                 return LRESULT(0);
             }
-            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => { let _ = DestroyWindow(hwnd); return LRESULT(0); }
+            WM_KEYDOWN => {
+                // an open dropdown takes the keys it uses (any other closes it); else Esc closes the window
+                let vk = wp.0 as u16;
+                let r = with_app(|a| {
+                    if !a.drop.as_ref().is_some_and(|d| d.settings) { return None; }
+                    let act = a.drop_key(vk);
+                    if act.is_none() { a.drop = None; }
+                    a.render_settings();
+                    if a.drop.is_none() { let _ = a.render(); let _ = InvalidateRect(a.hwnd, None, false); }
+                    Some(act.flatten())
+                }).flatten();
+                match r {
+                    Some(act) => { run_act(hwnd, act); return LRESULT(0); }
+                    None if vk == VK_ESCAPE.0 => { let _ = DestroyWindow(hwnd); return LRESULT(0); }
+                    None => {}
+                }
+            }
             WM_DESTROY => {
                 with_app(|a| { a.setwin = None; let _ = a.render(); let _ = InvalidateRect(a.hwnd, None, false); });
                 return LRESULT(0);

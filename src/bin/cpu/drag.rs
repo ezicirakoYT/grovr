@@ -15,7 +15,7 @@ use windows::Win32::UI::Shell::IDropTargetHelper;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper2, DSH_ALLOWDROPDESCRIPTIONTEXT, SHDRAGIMAGE};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{BHID_DataObject, ILCreateFromPathW, ILFree, IShellItemArray, SHCreateShellItemArrayFromIDLists, SHDoDragDrop};
+use windows::Win32::UI::Shell::{BHID_DataObject, ILCreateFromPathW, ILFree, IShellItemArray, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHOpenFolderAndSelectItems};
 
 /// A drag of ours is under way (the window ignores its own files being dropped back on it).
 static DRAGGING: AtomicBool = AtomicBool::new(false);
@@ -34,6 +34,22 @@ unsafe fn data(paths: &[PathBuf]) -> Option<IDataObject> {
     let d = SHCreateShellItemArrayFromIDLists(&ids).ok().and_then(|a: IShellItemArray| a.BindToHandler::<_, IDataObject>(None, &BHID_DataObject).ok());
     for p in ids { ILFree(Some(p)); }
     d
+}
+
+/// "Show in folder": opens the file's folder in Explorer with the file selected (a folder Explorer already shows is
+/// reused). A file that is gone opens the nearest folder of its path that still exists. The shell is asked directly,
+/// not through `explorer /select,<path>`, which the argument quoting of a path with a space breaks (Explorer then
+/// opens Documents). Off the window's thread: Explorer can take a moment.
+pub fn reveal(path: &std::path::Path) {
+    let s = path.to_string_lossy().replace('/', "\\");
+    let mut p = PathBuf::from(s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).or_else(|| s.strip_prefix(r"\\?\").map(str::to_string)).unwrap_or(s));
+    while !p.exists() { match p.parent() { Some(q) if !q.as_os_str().is_empty() => p = q.to_path_buf(), _ => return } }
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let id = ILCreateFromPathW(&HSTRING::from(p.as_os_str()));
+        if !id.is_null() { let _ = SHOpenFolderAndSelectItems(id, None, 0); ILFree(Some(id)); }
+        CoUninitialize();
+    });
 }
 
 /// The drag's picture: a premultiplied 32-bit bitmap (the shell takes it over) and where the pointer sits in it.

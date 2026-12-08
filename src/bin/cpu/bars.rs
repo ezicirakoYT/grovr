@@ -399,10 +399,11 @@ impl App {
     // ---------- the pointer over the bars
 
     pub(crate) fn win_button(&self, x: f32, y: f32) -> Option<Hot> {
-        if y >= TOP || self.menu { return None; }
+        if y >= TOP || self.menu || self.main_drop() { return None; }
         if x >= self.w - 46.0 { Some(Hot::Close) } else if x >= self.w - 92.0 { Some(Hot::Max) } else if x >= self.w - 138.0 { Some(Hot::Min) } else { None }
     }
     pub(crate) fn hover(&self, x: f32, y: f32) -> Hot {
+        if self.main_drop() { return self.drop_item_at(x, y).map(Hot::Drop).unwrap_or(Hot::None); }
         if self.menu { return self.menu_item_at(x, y).map(Hot::Menu).unwrap_or(Hot::None); }
         if self.ctx.is_some() { return self.ctx_item_at(x, y).map(Hot::Ctx).unwrap_or(Hot::None); }
         if self.sug_visible() && self.in_sug_panel(x, y) { return self.sug_at(x, y).map(Hot::Sug).unwrap_or(Hot::None); }
@@ -426,7 +427,8 @@ impl App {
             };
             if ht != HTNOWHERE { return LRESULT(ht as isize); }
         }
-        if y < TOP && !self.menu {
+        // (with a menu or dropdown open the bar is all ours: a click there closes it)
+        if y < TOP && !self.menu && !self.main_drop() {
             // empty stretches of the top bar move the window; every control (and the window buttons) is ours
             let control = self.win_button(x, y).is_some() || matches!(self.click_at(x, y), Some(c) if c != Click::Block);
             return LRESULT(if control { HTCLIENT } else { HTCAPTION } as isize);

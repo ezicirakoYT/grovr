@@ -1,4 +1,5 @@
-//! The on-demand side pane (opened from the play bar, the gear or the app menu) and the app menu itself.
+//! The on-demand side pane (opened from the play bar, the gear or the app menu), the app menu itself, and the
+//! dropdowns (Sort, Settings' choices).
 use crate::*;
 
 const PANE_PAD: f32 = 22.0;
@@ -7,6 +8,14 @@ const MENU_Y: f32 = 40.0;
 const MENU_W: f32 = 230.0;
 const ITEM_H: f32 = 32.0;
 const BANDS: [&str; 10] = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
+const DROP_TEXT: f32 = 34.0; // a dropdown's names start here (the chosen one's check sits before them)
+const DROP_MAX: f32 = 380.0; // the widest a dropdown gets (longer names end in an ellipsis)
+
+/// An open dropdown: the control it opened from (Click::Sort, Click::Pick(k)), its choices (and what each stands for,
+/// when that's more than its place: the output devices' ids), the chosen one, where it was last drawn (DIPs, in its
+/// window), the row the pointer or the arrow keys are on (the settings window's; the main window's is App::hot), and
+/// whether it's in the settings window.
+pub(crate) struct DropList { pub id: Click, pub items: Vec<String>, pub vals: Vec<String>, pub cur: usize, pub x: f32, pub y: f32, pub w: f32, pub hot: Option<usize>, pub settings: bool }
 
 impl App {
     fn side_x(&self) -> f32 { self.w - SIDE_W }
@@ -185,7 +194,7 @@ impl App {
         self.toggle(rx - 34.0, y + hh / 2.0 - 9.0, self.prefs.exclusive, 2); y += hh;
         section(texts, &mut y, "Appearance");
         label(texts, y, "Background", "");
-        self.pick(texts, rx, y, ["Faceted", "Plain", "Picture"][self.prefs.bg as usize % 3], 2); y += 34.0;
+        self.pick(texts, rx, y, BACKGROUNDS[self.prefs.bg as usize % 3], 2); y += 34.0;
         if self.prefs.bg == 2 {
             let name = std::path::Path::new(&self.prefs.bg_path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let bw = self.text_w(&w16("Choose picture…"), F_BODY) + 24.0;
@@ -257,7 +266,7 @@ impl App {
         self.draw_pl_sub(texts, x, y, &rows);
     }
 
-    /// A value that cycles when clicked ("Album ⌄").
+    /// A value with its dropdown ("Album ⌄"): a click lists the choices under it.
     unsafe fn pick(&mut self, texts: &mut Vec<Text>, rx: f32, y: f32, v: &str, id: u8) {
         let s = w16(v);
         let tw = self.text_w(&s, F_BODY);
@@ -297,6 +306,107 @@ impl App {
         self.rrect(rx - bw, y + 2.0, rx, y + 32.0, 5.0, 0x242424, 255);
         texts.push(Text { s: w16("Reset"), font: F_BODY, r: (rx - bw, y + 2.0, rx, y + 32.0), color: T1, right: false, spacing: false }.centered(self.text_w(&w16("Reset"), F_BODY)));
         self.hit((rx - bw, y + 2.0, bw, 30.0), Click::EqReset);
+    }
+
+    // ---------- dropdowns
+
+    /// Opens a dropdown under its control (drawn there on the next frame of its window).
+    pub(crate) fn open_drop(&mut self, id: Click, items: Vec<String>, vals: Vec<String>, cur: usize, settings: bool) {
+        self.menu = false;
+        self.ctx = None;
+        self.hot = Hot::None;
+        self.drop = Some(DropList { id, items, vals, cur, x: 0.0, y: 0.0, w: 0.0, hot: None, settings });
+    }
+    /// One of Settings' choices: 0 ReplayGain, 1 the output device, 2 the background.
+    pub(crate) fn open_pick(&mut self, k: u8) {
+        let (items, vals, cur) = match k {
+            0 => (REPLAY.iter().map(|s| s.to_string()).collect(), Vec::new(), self.prefs.replay),
+            1 => {
+                // the system's default first, then every device by name
+                let devs = self.au.sh.devices.lock().unwrap().clone();
+                let cur = self.prefs.device.as_ref().and_then(|d| devs.iter().position(|x| &x.0 == d)).map_or(0, |i| i + 1);
+                let items = std::iter::once("System default".to_string()).chain(devs.iter().map(|d| d.1.clone())).collect();
+                (items, std::iter::once(String::new()).chain(devs.into_iter().map(|d| d.0)).collect(), cur)
+            }
+            _ => (BACKGROUNDS.iter().map(|s| s.to_string()).collect(), Vec::new(), self.prefs.bg as usize % 3),
+        };
+        self.open_drop(Click::Pick(k), items, vals, cur, true);
+    }
+    /// A choice taken: the list closes and its control takes the value. Returns a dialog Settings has to open (a
+    /// picture for a background without one yet).
+    pub(crate) fn drop_pick(&mut self, i: usize) -> Option<setwin::SetAct> {
+        let d = self.drop.take()?;
+        self.hot = Hot::None;
+        if i >= d.items.len() { return None; }
+        match d.id {
+            Click::Sort => { if i != self.sort { self.sort = i; self.apply_query(); self.jump(Region::Main, 0); } }
+            Click::Pick(0) => self.prefs.replay = i,
+            Click::Pick(1) => self.prefs.device = d.vals.get(i).filter(|v| !v.is_empty()).cloned(),
+            Click::Pick(2) => {
+                self.prefs.bg = i as u8;
+                if i == 2 && self.prefs.bg_path.is_empty() { return Some(setwin::SetAct::PickPicture); }
+            }
+            _ => {}
+        }
+        if d.settings { self.save_session(); }
+        None
+    }
+    /// The open dropdown's row under the pointer.
+    pub(crate) fn drop_item_at(&self, x: f32, y: f32) -> Option<usize> {
+        let d = self.drop.as_ref()?;
+        if !(d.x + 6.0..d.x + d.w - 6.0).contains(&x) || y < d.y + 6.0 { return None; }
+        let i = ((y - d.y - 6.0) / ITEM_H) as usize;
+        (i < d.items.len()).then_some(i)
+    }
+    /// A key while a dropdown is open: the arrows, Home and End move along it, Enter and Space take the row they're
+    /// on (or keep the chosen one), Esc and Tab close it. None: a key it doesn't use. Some(a dialog Settings opens).
+    pub(crate) fn drop_key(&mut self, vk: u16) -> Option<Option<setwin::SetAct>> {
+        let d = self.drop.as_ref()?;
+        let (last, settings) = (d.items.len().saturating_sub(1), d.settings);
+        let at = (if settings { d.hot } else if let Hot::Drop(i) = self.hot { Some(i) } else { None }).unwrap_or(d.cur);
+        let to = match VIRTUAL_KEY(vk) {
+            VK_UP => at.saturating_sub(1),
+            VK_DOWN => (at + 1).min(last),
+            VK_HOME => 0,
+            VK_END => last,
+            VK_RETURN | VK_SPACE => return Some(self.drop_pick(at)),
+            VK_ESCAPE | VK_TAB => { self.drop = None; self.hot = Hot::None; return Some(None); }
+            _ => return None,
+        };
+        if settings { if let Some(d) = &mut self.drop { d.hot = Some(to); } } else { self.hot = Hot::Drop(to); }
+        Some(None)
+    }
+    /// The open dropdown, under its control (over it when there's no room below), right edges lined up: the right-click
+    /// menu's surface, the chosen choice checked. Drawn after its window's own hits (it finds its control among them).
+    pub(crate) unsafe fn draw_drop(&mut self, texts: &mut Vec<Text>) {
+        let Some(d) = &self.drop else { return };
+        let (id, settings, cur) = (d.id, d.settings, d.cur);
+        let hot = if settings { d.hot } else if let Hot::Drop(i) = self.hot { Some(i) } else { None };
+        let names: Vec<Vec<u16>> = d.items.iter().map(|s| w16(s)).collect();
+        // the control's place this frame (the window may have changed size since it opened)
+        let Some(r) = self.hits.iter().rev().find(|h| h.1 == id).map(|h| h.0) else { self.drop = None; return };
+        let tw = names.iter().map(|s| self.text_w(s, F_BODY)).fold(0.0f32, f32::max);
+        let hh = 6.0 + names.len() as f32 * ITEM_H + 6.0;
+        let w = (tw + DROP_TEXT + 18.0).max(r.2).min(DROP_MAX).min(self.w - 12.0);
+        let x = (r.0 + r.2 - w).min(self.w - 6.0 - w).max(6.0);
+        // above the play bar and its shadow in the player (see ctx_rows); inside the settings window
+        let (lo, hi) = if settings { (6.0, self.h - 6.0) } else { (TOP, self.h - BAR - Self::CTX_SHADOW) };
+        let below = r.1 + r.3 + 6.0;
+        let y = if below + hh > hi { (r.1 - 6.0 - hh).max(lo) } else { below };
+        if let Some(d) = &mut self.drop { d.x = x; d.y = y; d.w = w; }
+        self.hit((0.0, 0.0, self.w, self.h), Click::Block); // a click anywhere else closes it
+        for k in (1..=4).rev() {
+            let e = k as f32 * 3.0;
+            self.rrect(x - e * 0.5, y - e * 0.3 + 6.0, x + w + e * 0.5, y + hh + e + 4.0, 7.0 + e, 0x000000, 26);
+        }
+        self.rrect(x, y, x + w, y + hh, 7.0, 0x1d1d1d, 255);
+        for (i, s) in names.into_iter().enumerate() {
+            let iy = y + 6.0 + i as f32 * ITEM_H;
+            if hot == Some(i) { self.rrect(x + 6.0, iy, x + w - 6.0, iy + ITEM_H, 5.0, 0x2a2a2a, 255); }
+            if i == cur { self.icon(&self.ic.check, x + 14.0, iy + (ITEM_H - 12.0) / 2.0, 12.0, T1); }
+            texts.push(Text { s, font: F_BODY, r: (x + DROP_TEXT, iy, x + w - 14.0, iy + ITEM_H), color: T1, right: false, spacing: false });
+            self.hit((x + 6.0, iy, w - 12.0, ITEM_H), Click::DropItem(i as u8));
+        }
     }
 
     // ---------- the app menu (under the app icon)
