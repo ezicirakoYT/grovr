@@ -511,10 +511,9 @@ unsafe fn decode_fill(wic: &IWICImagingFactory, bytes: &[u8], w: u32, h: u32, fo
     conv.CopyPixels(&rc, w * 4, &mut buf).ok()?;
     ts::Pixmap::from_vec(buf, ts::IntSize::from_wh(w, h)?)
 }
-/// What a pooled decode is for: a grid cover, a round picture (key, px), an artist's backdrop at the band's size, the
-/// cover an artist's colour is taken from.
+/// What a pooled decode is for: a grid cover, or a round picture (key, px).
 #[derive(Clone, Copy)]
-pub(crate) enum Want { Tile(u64), Thumb(u64, u32), Backdrop(u64, u32, u32), Hue(u64) }
+pub(crate) enum Want { Tile(u64), Thumb(u64, u32) }
 /// How a pooled job decodes its file: to w×h (decode_at), or cover-fit and cropped (decode_fill).
 #[derive(Clone, Copy)]
 pub(crate) enum Dec { At(u32, u32), Fill(u32, u32, f32) }
@@ -563,23 +562,6 @@ impl DecodePool {
         while got < n { match self.done.recv() { Ok((i, px)) => { out[i] = px; got += 1; } Err(_) => break } }
         out
     }
-}
-/// The mockup's coverColor: the cover's average, weighted toward saturated pixels, as a calm mid tone (hsl l .30).
-unsafe fn cover_color(wic: &IWICImagingFactory, bytes: &[u8]) -> u32 {
-    match decode_at(wic, bytes, 24, 24) { Some(p) => color_of(&p), None => 0x2a2f3a }
-}
-/// cover_color's sum over the cover at 24×24.
-fn color_of(p: &ts::Pixmap) -> u32 {
-    let (mut r, mut g, mut b, mut w) = (0f32, 0f32, 0f32, 0f32);
-    for px in p.data().chunks_exact(4) {
-        let (pr, pg, pb) = (px[2] as f32, px[1] as f32, px[0] as f32);
-        let (mx, mn) = (pr.max(pg).max(pb), pr.min(pg).min(pb));
-        let wt = 0.15 + if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
-        r += pr * wt; g += pg * wt; b += pb * wt; w += wt;
-    }
-    let (h, s, _) = rgb_to_hsl(r / w, g / w, b / w);
-    let (r, g, b) = hsl_to_rgb(h, s.min(0.42), 0.30);
-    (r as u32) << 16 | (g as u32) << 8 | b as u32
 }
 
 /// `grid` enlarged `g` times (bilinear) into `img`, in bands of rows drawn side by side on a few threads. Each band is
@@ -692,7 +674,7 @@ enum Click {
     SearchClear, Sug(u8), RecentDel(u8), SugPanel, UseMusic, GenreRow(u64), GenrePlay(u64), AutoDj,
     TagField(u8), TagCover(u8), TagSave, TagCancel, // the tag editor's field, cover buttons (0 change, 1 remove), Save, Cancel // the search box's ×, a suggestion, a recent search's ×, the suggestions' surface
     // Tile: an album and its rank in the grid's list
-    Tile(u64, u64), PanelClose, PanelPlay(u64), Track(u64, u64, u8), ArtistRow(u64), ArtistPlay(u64),
+    Tile(u64, u64), PanelClose, PanelPlay(u64), Track(u64, u64, u8), ArtistRow(u64), ArtistPlay(u64), ArtistShuffle(u64),
     SideClose, Toggle(u8), Pick(u8), EqOn, CtxItem(usize), AddFolder, RemoveFolder(u8), Rescan, ChooseBg, EqReset, EqBand(u8), QueueRow(u64), Goto, Folder(u64), Lyric(u32),
     Prev, PlayPause, Next, Heart, Star(u8), Seek, Vol, Mute, Shuffle, Repeat, Lyrics, Queue, EqPane,
     Thumb(Region),
@@ -744,7 +726,7 @@ fn permute(i: u64, n: u64, seed: u64) -> u64 {
 
 struct PanelBg { album: u64, w: u32, h: u32, img: ts::Pixmap, avg: u32 }
 /// The artist page's header band: backdrop (or the artist's colour) fading into the page.
-struct Hero { artist: u64, w: u32, h: u32, img: ts::Pixmap, avg: u32, style: u8 }
+struct Hero { w: u32, h: u32, img: ts::Pixmap, avg: u32, style: u8 }
 /// The lyrics pane's motion: every line's top and height (laid out once per track and width), the scroll it glides
 /// with, and the change of current line it fades through.
 struct LyrAnim { track: u64, width: i32, tops: Vec<f32>, hs: Vec<f32>, off: f32, cur: Option<usize>, prev: Option<usize>, t: Instant, last: Instant }
@@ -786,8 +768,6 @@ struct App {
     strip: Option<(f32, f32)>, // DIPs: while a glide frame draws only the strip that scrolled in
     text_pool: Option<TextPool>, // started the first time a layer has several new strings at once
     pool: Option<DecodePool>, // started the first time a frame needs several covers at once
-    hue: HashMap<u64, u32>,     // an artist's cover colour (the band behind an artist without a backdrop)
-    backdrop: Option<(u64, u32, u32, ts::Pixmap)>, // an artist's backdrop decoded with the frame's covers, for ensure_hero
     small: HashMap<u64, ts::Pixmap>, // an album's cover at 8×8 (its panel's surface is made from it)
     warm: Option<Vec<usize>>, // the tabs the launch warm-up (timer 8) has still to draw, last first
     widths: RefCell<HashMap<(Vec<u16>, usize), f32>>, // text_w's answers (DIPs; the same at any scale)
@@ -925,9 +905,9 @@ impl App {
         let env = |k: &str| std::env::var(k).ok();
         let mut app = App {
             ic: icons::icons(), hwnd, s, w: pw as f32 / s, h: ph as f32 / s, dw, wic, canvas, scratch, sprites: HashMap::new(), sprite_gen: 0, gamma, fonts, facets: Vec::new(), facets_w: 0.0, icon: Vec::new(), brand_w: 0.0,
-            lib, tiles: HashMap::new(), thumbs: HashMap::new(), frame: 0, prefetch: Vec::new(), prefetch_px: 0, playing_px: None, art_job: Default::default(), art_req: (u64::MAX, 0), panel_bg: None, hero: None, bg_grey: None, strip: None, warm: None, text_pool: None, widths: RefCell::default(), pool: None, hue: HashMap::new(), backdrop: None, small: HashMap::new(), icon_sprites: RefCell::default(), shape_sprites: RefCell::default(), strip_pad: 0, text_clip: None, text_clip_x: None, marquee: (u64::MAX, Instant::now()), under: Vec::new(), drawn: None,
+            lib, tiles: HashMap::new(), thumbs: HashMap::new(), frame: 0, prefetch: Vec::new(), prefetch_px: 0, playing_px: None, art_job: Default::default(), art_req: (u64::MAX, 0), panel_bg: None, hero: None, bg_grey: None, strip: None, warm: None, text_pool: None, widths: RefCell::default(), pool: None, small: HashMap::new(), icon_sprites: RefCell::default(), shape_sprites: RefCell::default(), strip_pad: 0, text_clip: None, text_clip_x: None, marquee: (u64::MAX, Instant::now()), under: Vec::new(), drawn: None,
             tab: env("RT_TAB").and_then(|v| v.parse().ok()).unwrap_or(0), sort: 0, open: env("RT_OPEN").and_then(|v| v.parse().ok()).or(if bench { Some(alb) } else { None }), reveal: true, show_panel: false, tile_hold: None,
-            art_sel: None, gen_sel: env("RT_GENRE").and_then(|v| v.parse().ok()), art_alb: env("RT_ARTALB").and_then(|v| v.parse().ok()), folder: env("RT_FOLDER").and_then(|v| v.parse().ok()).unwrap_or(0), list_reveal: true, pos: [0; 4], target: [0; 4], anim_t: Instant::now(), scrollers: Vec::new(), goto: None, goto_row: None,
+            art_sel: env("RT_ARTSEL").and_then(|v| v.parse().ok()), gen_sel: env("RT_GENRE").and_then(|v| v.parse().ok()), art_alb: env("RT_ARTALB").and_then(|v| v.parse().ok()), folder: env("RT_FOLDER").and_then(|v| v.parse().ok()).unwrap_or(0), list_reveal: true, pos: [0; 4], target: [0; 4], anim_t: Instant::now(), scrollers: Vec::new(), goto: None, goto_row: None,
             query: Vec::new(), sq: library::Query::default(), caret: 0, focus: false, caret_on: true, sb: searchbox::SearchState::new(),
             pane: match env("RT_PANE").as_deref() { Some("lyrics") => Some(Pane::Lyrics), Some("queue") => Some(Pane::Queue), Some("eq") => Some(Pane::Eq), Some("keys") => Some(Pane::Keys), Some("about") => Some(Pane::About), _ => None },
             menu: env("RT_MENU").is_some(),
@@ -1184,8 +1164,6 @@ impl App {
             match (w, img) {
                 (Want::Tile(al), Some(img)) => { self.tiles.insert(al, Cover { img, draft: live, used: f }); }
                 (Want::Thumb(key, px), Some(img)) => { self.thumbs.insert((key, px), Cover { img, draft: false, used: f }); }
-                (Want::Backdrop(a, bw, bh), Some(img)) => self.backdrop = Some((a, bw, bh, img)),
-                (Want::Hue(a), img) => { if self.hue.len() >= 4096 { self.hue.clear(); } self.hue.insert(a, img.map_or(0x2a2f3a, |p| color_of(&p))); }
                 _ => {} // unreadable: the drawing code tries once more and draws its placeholder, as before
             }
         }
@@ -2115,10 +2093,16 @@ impl App {
             Click::GenreRow(g) => { if self.gen_sel != Some(g) { self.art_alb = None; self.jump(Region::Detail, 0); } self.gen_sel = Some(g); }
             Click::GenrePlay(g) => { let t = self.lib.genre_tracks(g); self.play_list(t, 0); }
             Click::ArtistRow(i) => { if self.art_sel != Some(i) { self.art_alb = None; self.jump(Region::Detail, 0); } self.art_sel = Some(i); }
-            Click::ArtistPlay(i) => {
+            Click::ArtistPlay(i) | Click::ArtistShuffle(i) => {
                 let n = self.lib.count(library::List::ArtistAlbums(i));
                 let ids: Vec<u64> = self.lib.ids(library::List::ArtistAlbums(i), 0, n).into_iter().flat_map(|a| self.lib.album_tracks(a)).collect();
-                self.play_list(ids, 0);
+                // Shuffle: shuffle turned on, starting anywhere (play_list spreads the rest out after it)
+                let at = if matches!(c, Click::ArtistShuffle(_)) && !ids.is_empty() {
+                    self.shuffle = true;
+                    self.rng ^= self.rng << 13; self.rng ^= self.rng >> 7; self.rng ^= self.rng << 17;
+                    (self.rng % ids.len() as u64) as usize
+                } else { 0 };
+                self.play_list(ids, at);
             }
             Click::SideClose => self.pane = None,
             Click::Toggle(k) => { let p = &mut self.prefs; match k { 0 => p.gapless ^= true, 2 => p.exclusive ^= true, 3 => p.discord ^= true, _ => {} } self.presence_sync(); }
@@ -2432,6 +2416,7 @@ const F_BADGE: usize = 13; // 9.5 bold (repeat-one's "1")
 const F_SMALL12: usize = 14; // 12 (settings notes, menu shortcuts)
 #[allow(dead_code)]
 const F_SEMI: usize = 15; // 12.5 semibold
+const F_HERO: usize = 17; // 30 semibold (the artist's name in their header)
 unsafe fn make_fonts(dw: &IDWriteFactory) -> Result<Vec<Fmt>> {
     let n = DWRITE_FONT_WEIGHT_NORMAL; let sb = DWRITE_FONT_WEIGHT_SEMI_BOLD;
     let wrapped = |size: f32, line: f32| -> Result<Fmt> {
@@ -2457,6 +2442,7 @@ unsafe fn make_fonts(dw: &IDWriteFactory) -> Result<Vec<Fmt>> {
         fmt(dw, 13.5, n)?, fmt(dw, 12.5, n)?, fmt(dw, 13.5, sb)?, fmt(dw, 12.5, sb)?, fmt(dw, 19.0, sb)?, fmt(dw, 13.5, n)?,
         fmt(dw, 20.0, sb)?, fmt(dw, 26.0, sb)?, wrapped(13.5, 19.5)?, wrapped(14.5, 24.0)?, fmt(dw, 14.0, sb)?, fmt(dw, 12.0, sb)?,
         fmt(dw, 11.0, n)?, fmt(dw, 9.5, DWRITE_FONT_WEIGHT_BOLD)?, fmt(dw, 12.0, n)?, fmt(dw, 12.5, sb)?, centred(14.5, 24.0)?,
+        fmt(dw, 30.0, sb)?,
     ])
 }
 

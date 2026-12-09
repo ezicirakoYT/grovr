@@ -182,7 +182,7 @@ impl App {
         self.au.sh.track.store(cur, std::sync::atomic::Ordering::Relaxed);
         if self.gen != 0 && next_path.is_some() { self.send_next(); }
         // nothing from the old library stays on screen
-        self.tiles.clear(); self.thumbs.clear(); self.prefetch.clear(); self.hue.clear(); self.small.clear(); self.backdrop = None;
+        self.tiles.clear(); self.thumbs.clear(); self.prefetch.clear(); self.small.clear();
         self.panel_bg = None; self.hero = None; self.playing_px = None; self.art_req = (u64::MAX, 0); self.win_title = u64::MAX; self.card_art = None; self.lyrics = None; self.drawn = None;
         self.open = None; self.art_sel = None; self.art_alb = None; self.folder = 0; self.selected.clear(); self.anchor = None;
         for i in 0..4 { self.pos[i] = 0; self.target[i] = 0; }

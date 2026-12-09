@@ -16,6 +16,7 @@ pub struct TrackRow { pub album: u64, pub disc: u16, pub no: u16, pub title: Str
 #[allow(dead_code)]
 pub struct FolderRow { pub parent: Option<u64>, pub name: String, pub n_folders: u64, pub n_tracks: u64, pub n_all: u64, pub cover_album: Option<u64> }
 #[allow(dead_code)] // cover: the scanner still writes it
+#[allow(dead_code)]
 pub struct ArtistRow { pub name: String, pub n_albums: u64, pub n_tracks: u64, pub secs: u64, pub cover: Option<u64>, pub pic: bool, pub backdrop: bool, pub years: String, pub bio: String }
 
 /// The lists the UI shows. Each has a length and is read by rank ranges.
@@ -319,7 +320,6 @@ impl Library {
     }
     pub fn cover_path(&self, cover: u64) -> PathBuf { self.dir.join("covers").join(format!("{cover}.jpg")) }
     pub fn pic_path(&self, artist: u64) -> PathBuf { self.dir.join("artists").join(format!("{artist}.jpg")) }
-    pub fn backdrop_path(&self, artist: u64) -> PathBuf { self.dir.join("artists").join(format!("{artist}_bg.jpg")) }
 
     // ---------- rows (cached while they are on screen)
 
