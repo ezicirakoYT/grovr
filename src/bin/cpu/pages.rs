@@ -7,7 +7,11 @@ use library::List;
 
 const ROW_LIST: f32 = 34.0; // the artist list
 const ROW_TRK: f32 = 32.0; // the Tracks table
-const HERO_H: f32 = 138.0; // the artist header band
+const HERO_H: f32 = 168.0;
+const HERO_ART_W: f32 = 2400.0; // the header art's width (DIPs): built once per scale, wider than any page shows
+const HERO_FADE: f32 = 0.78; // where it starts fading into the page (a share of its height) // the artist header band
+const HERO_PIC: f32 = 112.0; // the artist's picture in it, and how far down
+const HERO_PIC_Y: f32 = 26.0;
 pub(crate) const TRK_HEAD: f32 = TOP + 8.0 + 34.0; // where the Tracks table's rows start (under its header)
 pub(crate) const FOLD_HEAD: f32 = TOP + 40.0 + 34.0; // where the folder list's rows start (under its path and header)
 /// Thumbnail cache key of an artist's own picture (album covers use the album id).
@@ -376,22 +380,12 @@ impl App {
             }
             let mut wants = Vec::new();
             if let (Some(a), Some(g)) = (sel, &page) {
-                let (s, dw) = (self.s, cw - LIST_W);
+                let s = self.s;
                 let pv = self.view(Region::Detail, TOP, bottom);
                 let hy = pv.y(0);
-                if hy + 20.0 >= TOP - 96.0 {
+                if hy + HERO_PIC_Y >= TOP - HERO_PIC {
                     let key = if self.lib.artist(a).pic { Some(PIC | a) } else { self.lib.artist_first_cover(a) };
-                    if let Some(key) = key { keys.push((key, (96.0 * s).round() as u32)); }
-                }
-                let (bw, bh) = ((dw * s).round() as u32, (HERO_H * s).round() as u32);
-                let fresh = self.hero.as_ref().is_some_and(|x| x.artist == a && x.w == bw && x.h == bh && x.style == self.artist_style);
-                if hy + HERO_H > TOP && bw > 0 && bh > 0 && !fresh {
-                    let ar = self.lib.artist(a);
-                    if ar.backdrop { wants.push((Want::Backdrop(a, bw, bh), self.lib.backdrop_path(a), Dec::Fill(bw, bh, 0.28))); }
-                    else if !self.hue.contains_key(&a) {
-                        let src = if ar.pic { Some(self.lib.pic_path(a)) } else { self.lib.artist_first_cover(a).and_then(|c| self.lib.album(c).cover).map(|c| self.lib.cover_path(c)) };
-                        if let Some(p) = src { wants.push((Want::Hue(a), p, Dec::At(24, 24))); }
-                    }
+                    if let Some(key) = key { keys.push((key, (HERO_PIC * s).round() as u32)); }
                 }
                 let shown = self.grid_shown(g, pv);
                 wants.extend(self.want_tiles(&shown, (g.tw * s).round() as u32));
@@ -446,43 +440,105 @@ impl App {
         let (ix, iw) = (x0 + PAD, dw - 2.0 * PAD);
         let ar = self.lib.artist(sel);
         let v = self.view(Region::Detail, TOP, bottom);
-        // header band: the artist's backdrop (darkened), or their colour, fading into the page
+        // header art: built once per scale, wider than the page and the same for every artist; its right end sits at
+        // the page's right edge, and only the part in view is copied (rows above the fade are copied whole)
         let hy = v.y(0);
         if hy + HERO_H > TOP {
-            self.ensure_hero(sel, (dw * s).round() as u32, (HERO_H * s).round() as u32);
+            let bw = (dw * s).round() as u32;
+            self.ensure_hero(bw.max((HERO_ART_W * s).round() as u32), (HERO_H * s).round() as u32);
             if let Some(h) = &self.hero {
-                self.pm().draw_pixmap((x0 * s).round() as i32, (hy * s).round() as i32, h.img.as_ref(), &ts::PixmapPaint::default(), ts::Transform::identity(), None);
+                let (cw_, ch_) = (self.canvas.w as i32, self.canvas.h as i32);
+                let (bx, by) = ((x0 * s).round() as i32, (hy * s).round() as i32);
+                let bw = (bw as i32).min(cw_ - bx);
+                let off = h.w as i32 - bw;
+                let (r0, r1) = self.clip_px(TOP, bottom);
+                let opaque = (h.h as f32 * HERO_FADE) as i32;
+                let dst = std::slice::from_raw_parts_mut(self.canvas.bits, (cw_ * ch_ * 4) as usize);
+                let src = h.img.data();
+                for row in by.max(r0).max(0)..(by + h.h as i32).min(r1).min(ch_) {
+                    let sy = row - by;
+                    let si = ((sy * h.w as i32 + off) * 4) as usize;
+                    let di = ((row * cw_ + bx) * 4) as usize;
+                    let (sr, dr) = (&src[si..si + bw as usize * 4], &mut dst[di..di + bw as usize * 4]);
+                    if sy < opaque { dr.copy_from_slice(sr); continue; }
+                    for (d, s_) in dr.chunks_exact_mut(4).zip(sr.chunks_exact(4)) {
+                        let ia = 255 - s_[3] as u32;
+                        for k in 0..3 { d[k] = (s_[k] as u32 + (d[k] as u32 * ia + 127) / 255).min(255) as u8; }
+                    }
+                }
             }
         }
         let avg = self.hero.as_ref().map(|h| h.avg).unwrap_or(PAGE);
         // picture (round when it's a real photo of the artist, else their biggest album's cover)
-        let pic = 96.0;
-        if hy + 20.0 >= TOP - pic {
-            self.artist_under(ix + pic / 2.0, hy + 20.0 + pic / 2.0, pic / 2.0, true);
-            self.artist_avatar(sel, ar.pic, ix, hy + 20.0, pic, 1.0);
-            self.artist_over(&ar, ix + pic / 2.0, hy + 20.0 + pic / 2.0, pic / 2.0, true, true);
+        let (pic, py) = (HERO_PIC, hy + HERO_PIC_Y);
+        if py >= TOP - pic {
+            self.artist_under(ix + pic / 2.0, py + pic / 2.0, pic / 2.0, true);
+            self.artist_avatar(sel, ar.pic, ix, py, pic, 1.0);
+            self.artist_over(&ar, ix + pic / 2.0, py + pic / 2.0, pic / 2.0, true, true);
         }
-        // name with play beside it, stats, two lines of bio, centred as a block beside the picture
-        let tx = ix + pic + 22.0 + if self.artist_style == 1 { 28.0 } else { 0.0 };
-        let tw = (iw - pic - 22.0).min(760.0);
+        // the name large, the stats, two lines of bio, then Play all and Shuffle: one block beside the picture
+        let tx = ix + pic + 34.0 + if self.artist_style == 1 { 28.0 } else { 0.0 };
+        let tw = (iw - pic - 34.0).min(760.0);
         let name = w16(&ar.name);
-        let nw = self.text_w(&name, F_ARTIST).min(tw - 40.0);
+        let nw = self.text_w(&name, F_HERO).min(tw);
         let has_bio = !ar.bio.is_empty();
-        let block = 34.0 + 2.0 + 20.0 + if has_bio { 6.0 + 39.0 } else { 0.0 };
+        let block = 40.0 + 2.0 + 20.0 + if has_bio { 8.0 + 39.0 } else { 0.0 } + 14.0 + 28.0;
         let by = hy + (HERO_H - block) / 2.0;
-        if v.inside(by, by + 34.0) {
-            texts.push(Text { s: name, font: F_ARTIST, r: (tx, by, tx + nw + 2.0, by + 34.0), color: T1, right: false, spacing: false });
-            // play (pause while one of the artist's tracks plays), centred on the name's capitals
-            let iy = by + 17.0 + self.cap_mid(F_ARTIST) - 9.0;
-            self.icon(if self.playing && self.artist_here(sel) { &self.ic.pause_fill } else { &self.ic.play_fill }, tx + nw + 12.0, iy, 18.0, ICON_STRONG);
-            self.hit((tx + nw + 9.0, iy - 3.0, 24.0, 24.0), Click::ArtistPlay(sel));
-        }
-        let stats: Vec<String> = [format!("{} album{}", thousands(ar.n_albums), if ar.n_albums == 1 { "" } else { "s" }), format!("{} tracks", thousands(ar.n_tracks)), fmt_long(ar.secs as f32), ar.years.clone()]
+        if v.inside(by, by + 40.0) { texts.push(Text { s: name, font: F_HERO, r: (tx - 1.0, by, tx + nw + 2.0, by + 40.0), color: T1, right: false, spacing: false }); }
+        // what the grid below doesn't already say: how many songs, how long, which years
+        let stats: Vec<String> = [format!("{} song{}", thousands(ar.n_tracks), if ar.n_tracks == 1 { "" } else { "s" }), fmt_long(ar.secs as f32), ar.years.clone()]
             .into_iter().filter(|x| !x.is_empty()).collect();
-        if v.inside(by + 36.0, by + 56.0) { texts.push(Text { s: w16(&stats.join(" · ")), font: F_BODY, r: (tx, by + 36.0, tx + tw, by + 56.0), color: tint(avg, 0.66), right: false, spacing: false }); }
-        if has_bio && v.inside(by + 62.0, by + 101.0) { texts.push(Text { s: w16(&ar.bio), font: F_BIO, r: (tx, by + 62.0, tx + tw, by + 101.0), color: tint(avg, 0.62), right: false, spacing: false }); }
+        let sy = by + 42.0;
+        if v.inside(sy, sy + 20.0) { texts.push(Text { s: w16(&stats.join(" · ")), font: F_BODY, r: (tx, sy, tx + tw, sy + 20.0), color: tint(avg, 0.66), right: false, spacing: false }); }
+        let mut ny = sy + 20.0;
+        if has_bio {
+            if v.inside(ny + 8.0, ny + 47.0) { texts.push(Text { s: w16(&ar.bio), font: F_BIO, r: (tx, ny + 8.0, tx + tw, ny + 47.0), color: tint(avg, 0.62), right: false, spacing: false }); }
+            ny += 47.0;
+        }
+        let bt = ny + 14.0;
+        if v.inside(bt - 4.0, bt + 32.0) {
+            self.flush(texts); // the buttons' faces go under their labels
+            let x = self.gloss_button(texts, tx, bt, "Play all", true, Click::ArtistPlay(sel));
+            self.gloss_button(texts, x + 10.0, bt, "Shuffle", false, Click::ArtistShuffle(sel));
+        }
         // the albums, by year; clicking one opens its panel below its row
         self.draw_grid(&g, v, Sub::Year, texts);
+    }
+
+    /// A glossy button, the 2005 kind: a pill lit from above (its upper half brighter, a hard step at the middle, a
+    /// bright line along its top edge), a soft shadow under it. Light (the main action) or dark. Returns its right edge.
+    unsafe fn gloss_button(&mut self, texts: &mut Vec<Text>, x: f32, y: f32, label: &str, light: bool, click: Click) -> f32 {
+        let s = self.s;
+        let (h, ic) = (28.0, 11.0);
+        let t = w16(label);
+        let w = (16.0 + ic + 8.0 + self.text_w(&t, F_SEMI) + 18.0).round();
+        let (l, tp, r, b) = (x * s, y * s, (x + w) * s, (y + h) * s);
+        let rad = h / 2.0 * s;
+        // the shadow: the pill's outline widened in faint steps, a little lower
+        for k in 1..=3 {
+            let e = k as f32 * 1.5;
+            self.rrect(x - e * 0.5, y + 1.0 - e * 0.2, x + w + e * 0.5, y + h + 1.5 + e, h / 2.0 + e, 0x000000, 26);
+        }
+        if let Some(path) = rrect_path(l, tp, r, b, rad, true, true) {
+            let stops: Vec<(f32, u32)> = if light { vec![(0.0, 0xfbfbfb), (0.48, 0xe6e6e6), (0.52, 0xd4d4d4), (1.0, 0xc2c2c2)] } else { vec![(0.0, 0x5c5c5c), (0.48, 0x3c3c3c), (0.52, 0x2f2f2f), (1.0, 0x262626)] };
+            let g = ts::LinearGradient::new(ts::Point::from_xy(0.0, tp), ts::Point::from_xy(0.0, b), stops.into_iter().map(|(o, c)| ts::GradientStop::new(o, col(c))).collect(), ts::SpreadMode::Pad, ts::Transform::identity());
+            if let Some(shader) = g {
+                let mut pnt = ts::Paint::default();
+                pnt.shader = shader; pnt.anti_alias = true;
+                self.pm().fill_path(&path, &pnt, ts::FillRule::Winding, ts::Transform::identity(), None);
+            }
+            let edge = if light { painta(0x000000, 130) } else { painta(0xffffff, 46) };
+            self.pm().stroke_path(&path, &edge, &ts::Stroke { width: s.max(1.0), ..Default::default() }, ts::Transform::identity(), None);
+        }
+        // the bright line along the top
+        self.rect(x + h / 2.0, y + 1.0, x + w - h / 2.0, y + 1.0 + 1.0 / s, if light { 0xffffff } else { 0x7a7a7a });
+        let fg = if light { 0x141414 } else { T1 };
+        let icon = if light { &self.ic.play_fill } else { &self.ic.shuffle };
+        self.icon(icon, x + 16.0, y + (h - ic) / 2.0, ic, fg);
+        let tw = self.text_w(&t, F_SEMI);
+        texts.push(Text { s: t, font: F_SEMI, r: (x + 16.0 + ic + 8.0, y, x + 16.0 + ic + 8.0 + tw + 2.0, y + h - 1.0), color: fg, right: false, spacing: false });
+        self.hit((x, y, w, h), click);
+        x + w
     }
 
     /// An artist's picture, always round: their own photo when the library has one, else the cover of their first album
@@ -536,7 +592,7 @@ impl App {
     /// library is theirs: the artist with the most albums fills the ring).
     unsafe fn artist_over(&mut self, ar: &library::ArtistRow, cx: f32, cy: f32, r: f32, header: bool, on: bool) {
         match self.artist_style {
-            0 if header => { self.arc(cx, cy, r + 6.0, 1.0, 0.0, 360.0, 0xffffff, 50); self.arc(cx, cy, r + 11.0, 3.0, 0.0, 270.0, 0xdadada, 235); }
+            0 if header => self.arc(cx, cy, r + 6.0, 1.0, 0.0, 360.0, 0xffffff, 70),
             0 if on => self.arc(cx, cy, r + 3.5, 1.6, 0.0, 270.0, 0xdadada, 230),
             2 => {
                 let most = self.lib.artist(0).n_albums.max(1) as f32;
@@ -549,66 +605,112 @@ impl App {
         }
     }
 
-    /// The artist header band, built once per artist and size: backdrop (cover-fit, darkened from .50 to .72) or the
-    /// artist's colour, with the bottom 55% fading out so the page's texture shows through.
-    unsafe fn ensure_hero(&mut self, a: u64, w: u32, h: u32) {
+    /// The artist header's art, the same behind every artist: dark crystal shards, lit from the upper right, their
+    /// lit edges catching a copper (or, facing away, a cool blue) light; quieter toward the left where the name sits,
+    /// fading into the page at the bottom. Built once per scale (and only rebuilt for a page wider than it): about a
+    /// hundred and fifty filled triangles and their edges, nothing per pixel but the fade of its last rows.
+    unsafe fn ensure_hero(&mut self, w: u32, h: u32) {
         if w == 0 || h == 0 { return; } // a window too narrow for the page has no band
-        if let Some(x) = &self.hero { if x.artist == a && x.w == w && x.h == h && x.style == self.artist_style { return; } }
+        if let Some(x) = &self.hero { if x.w == w && x.h == h && x.style == self.artist_style { return; } } // any artist: the art is the same
         let Some(mut img) = ts::Pixmap::new(w.max(1), h.max(1)) else { return };
-        let ar = self.lib.artist(a);
-        let pre = self.backdrop.take().filter(|b| (b.0, b.1, b.2) == (a, w, h)).map(|b| b.3); // decoded with the frame's covers
-        let backdrop = if ar.backdrop { pre.or_else(|| std::fs::read(self.lib.backdrop_path(a)).ok().and_then(|b| decode_fill(&self.wic, &b, w, h, 0.28))) } else { None };
-        match backdrop {
-            Some(b) => {
-                img = b;
-                // per row: one table of the 256 values (the same sum as per byte, done 256 times instead of 3w)
-                for (y, row) in img.data_mut().chunks_exact_mut((w * 4) as usize).enumerate() {
-                    let f = y as u32 as f32 / h as f32;
-                    let (al, c) = (0.50 + 0.22 * f, 14.0 + 4.0 * f);
-                    let lut: [u8; 256] = std::array::from_fn(|v| (v as u8 as f32 * (1.0 - al) + c * al) as u8);
-                    for px in row.chunks_exact_mut(4) { px[0] = lut[px[0] as usize]; px[1] = lut[px[1] as usize]; px[2] = lut[px[2] as usize]; px[3] = 255; }
-                }
-            }
-            None => {
-                // the colour is the same at any band size: worked out once per artist (a resize redraws only the band)
-                let c = match self.hue.get(&a) {
-                    Some(&c) => c,
-                    None => {
-                        let src = if ar.pic { std::fs::read(self.lib.pic_path(a)).ok() } else { self.lib.artist_first_cover(a).and_then(|c| self.lib.album(c).cover).and_then(|c| std::fs::read(self.lib.cover_path(c)).ok()) };
-                        let c = src.map(|b| cover_color(&self.wic, &b)).unwrap_or(0x2a2f3a);
-                        if self.hue.len() >= 4096 { self.hue.clear(); }
-                        self.hue.insert(a, c);
-                        c
-                    }
-                };
-                img.fill(col(c));
-            }
+        let s = self.s;
+        let (wd, hd) = (w as f32 / s, h as f32 / s);
+        // testing: RT_HEROART=<picture> draws that picture as the header's art (cover-fit, fading out at the bottom)
+        if let Some(art) = std::env::var("RT_HEROART").ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| decode_fill(&self.wic, &b, w, h, 0.5)) { img = art; }
+        else { shards(&mut img, wd, hd, s); }
+        // the fade into the page: the last rows only (premultiplied, so every channel)
+        let f0 = (h as f32 * HERO_FADE) as usize;
+        for (y, row) in img.data_mut().chunks_exact_mut((w * 4) as usize).enumerate().skip(f0) {
+            let m = (1.0 - (y - f0) as f32 / (h as usize - f0).max(1) as f32).max(0.0);
+            let lut: [u8; 256] = std::array::from_fn(|v| (v as f32 * m).round() as u8);
+            for ch in row.iter_mut() { *ch = lut[*ch as usize]; }
         }
-        // average of the band's upper part (what the text sits on)
-        let (mut sum, mut n) = ([0u64; 3], 0u64);
-        for px in img.data()[..(w * h * 4 * 6 / 10) as usize].chunks_exact(4) { sum[0] += px[2] as u64; sum[1] += px[1] as u64; sum[2] += px[0] as u64; n += 1; }
-        let n = n.max(1);
-        let avg = ((sum[0] / n) as u32) << 16 | ((sum[1] / n) as u32) << 8 | (sum[2] / n) as u32;
-        for (y, row) in img.data_mut().chunks_exact_mut((w * 4) as usize).enumerate() {
-            let f = y as f32 / h as f32;
-            let m = if f < 0.45 { 1.0 } else { 1.0 - (f - 0.45) / 0.55 };
-            if m >= 1.0 { continue; }
-            let lut: [u8; 256] = std::array::from_fn(|v| (v as u8 as f32 * m).round() as u8);
-            for ch in row.iter_mut() { *ch = lut[*ch as usize]; } // premultiplied: every channel, alpha too
-        }
-        // the groove-halo look: faint record grooves rippling out from the picture across the band
-        if self.artist_style == 0 {
-            let s = self.s;
-            let (cx, cy) = ((PAD + 48.0) * s, 68.0 * s);
-            let mut pm = img.as_mut();
-            let mut r = 68.0f32;
-            while r < w as f32 / s + 60.0 {
-                let a = (20.0 * (1.0 - (r - 68.0) / 640.0)).max(0.0);
-                if a < 2.0 { break; }
-                if let Some(p) = ts::PathBuilder::from_circle(cx, cy, r * s) { pm.stroke_path(&p, &painta(0xffffff, a as u8), &ts::Stroke { width: 1.0, ..Default::default() }, ts::Transform::identity(), None); }
-                r += 9.0;
-            }
-        }
-        self.hero = Some(Hero { artist: a, w, h, img, avg, style: self.artist_style });
+        let avg = PAGE;
+        self.hero = Some(Hero { w, h, img, avg, style: self.artist_style });
     }
+}
+
+/// The shards: a Delaunay mesh of scattered points (denser toward the right, where the light falls), each triangle a
+/// facet tilted at random and lit by one light from the upper right; the brighter facets' edges drawn in the light's
+/// colour with a soft halo. `wd` × `hd` DIPs at scale `s`; the composition sits at the right end (as a page of about
+/// 1330 DIPs shows it), so a wider page shows more of its quiet left. Colours are given blue-first: the canvas is BGRA.
+fn shards(img: &mut ts::Pixmap, wd: f32, hd: f32, s: f32) {
+    let mut seed = std::env::var("RT_SHARDSEED").ok().and_then(|v| v.parse().ok()).unwrap_or(3u32); // testing: RT_SHARDSEED picks another scatter
+    let mut rnd = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 };
+    let n_base = (46.0 * wd / 1328.0).round() as usize;
+    let mut pts: Vec<(f32, f32)> = (0..n_base).map(|_| (rnd() * (wd + 200.0) - 100.0, rnd() * (hd + 200.0) - 100.0)).collect();
+    let focus = wd - 1328.0 * 0.3;
+    pts.extend((0..30).map(|_| (focus + (rnd() - 0.5) * 500.0, rnd() * (hd + 60.0) - 30.0)));
+    let light = { let v = [0.55f32, -0.55, 0.62]; let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(); [v[0] / n, v[1] / n, v[2] / n] };
+    let bgr = |r: f32, g: f32, b: f32, a: f32| ts::Color::from_rgba(b.clamp(0.0, 1.0), g.clamp(0.0, 1.0), r.clamp(0.0, 1.0), a.clamp(0.0, 1.0)).unwrap_or(ts::Color::BLACK);
+    img.fill(bgr(14.0 / 255.0, 15.0 / 255.0, 18.0 / 255.0, 1.0));
+    let mut pm = img.as_mut();
+    let mut edges: Vec<(ts::Path, [f32; 3], f32)> = Vec::new();
+    for t in delaunay(&pts) {
+        let p = [pts[t[0]], pts[t[1]], pts[t[2]]];
+        let (nx, ny) = (rnd() * 1.8 - 0.9, rnd() * 1.8 - 0.9);
+        let nl_ = (nx * nx + ny * ny + 1.0).sqrt();
+        let lit = ((nx * light[0] + ny * light[1] + light[2]) / nl_).max(0.0).powi(4);
+        let cx = (p[0].0 + p[1].0 + p[2].0) / 3.0;
+        let u = 1.0 - (wd - cx) / 1328.0; // where it is in the composition
+        let k = 0.5 + 0.5 * ((u - 0.15) / 0.5).clamp(0.0, 1.0);
+        let tint = if nx < 0.0 { [110.0f32, 170.0, 255.0] } else { [255.0f32, 170.0, 90.0] }; // cool facing away, copper toward
+        let v = 15.0 + 70.0 * lit * k + 10.0 * k;
+        let c = [v + tint[0] * 0.10 * lit * k, v + tint[1] * 0.10 * lit * k, v * 1.06 + tint[2] * 0.10 * lit * k];
+        let mut pb = ts::PathBuilder::new();
+        pb.move_to(p[0].0 * s, p[0].1 * s); pb.line_to(p[1].0 * s, p[1].1 * s); pb.line_to(p[2].0 * s, p[2].1 * s); pb.close();
+        let Some(path) = pb.finish() else { continue };
+        let mut paint = ts::Paint::default();
+        paint.set_color(bgr(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, 1.0)); paint.anti_alias = true;
+        pm.fill_path(&path, &paint, ts::FillRule::Winding, ts::Transform::identity(), None);
+        // a hairline of the same colour closes the seam anti-aliasing leaves between neighbours
+        pm.stroke_path(&path, &paint, &ts::Stroke { width: 0.8, ..Default::default() }, ts::Transform::identity(), None);
+        if lit > 0.2 { edges.push((path, tint, 0.95 * (lit * 1.6).min(1.0) * k)); }
+    }
+    // the lit edges over every facet: a soft halo, then the line
+    for (path, tint, a) in &edges {
+        for (wd_, al) in [(7.0f32, 0.10f32), (3.5, 0.22), (1.0, 1.0)] {
+            let mut paint = ts::Paint::default();
+            paint.set_color(bgr(tint[0] / 255.0, tint[1] / 255.0, tint[2] / 255.0, a * al)); paint.anti_alias = true;
+            pm.stroke_path(path, &paint, &ts::Stroke { width: wd_ * s, line_join: ts::LineJoin::Round, ..Default::default() }, ts::Transform::identity(), None);
+        }
+    }
+}
+
+/// The Delaunay triangulation of a few hundred points at most (Bowyer–Watson): triangles as point indices.
+fn delaunay(pts: &[(f32, f32)]) -> Vec<[usize; 3]> {
+    let n = pts.len();
+    if n < 3 { return Vec::new(); }
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(x, y) in pts { x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y); }
+    let (d, mx, my) = ((x1 - x0).max(y1 - y0) * 20.0, (x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let mut p: Vec<(f64, f64)> = pts.iter().map(|&(x, y)| (x as f64, y as f64)).collect();
+    p.extend([((mx - d) as f64, (my - d) as f64), (mx as f64, (my + d) as f64), ((mx + d) as f64, (my - d) as f64)]);
+    let inside = |t: &[usize; 3], x: f64, y: f64| {
+        let (a, b, c) = (p[t[0]], p[t[1]], p[t[2]]);
+        let dd = 2.0 * (a.0 * (b.1 - c.1) + b.0 * (c.1 - a.1) + c.0 * (a.1 - b.1));
+        if dd.abs() < 1e-12 { return false; }
+        let (a2, b2, c2) = (a.0 * a.0 + a.1 * a.1, b.0 * b.0 + b.1 * b.1, c.0 * c.0 + c.1 * c.1);
+        let ux = (a2 * (b.1 - c.1) + b2 * (c.1 - a.1) + c2 * (a.1 - b.1)) / dd;
+        let uy = (a2 * (c.0 - b.0) + b2 * (a.0 - c.0) + c2 * (b.0 - a.0)) / dd;
+        (x - ux).powi(2) + (y - uy).powi(2) < (a.0 - ux).powi(2) + (a.1 - uy).powi(2)
+    };
+    let mut tris: Vec<[usize; 3]> = vec![[n, n + 1, n + 2]];
+    for i in 0..n {
+        let (x, y) = p[i];
+        let bad: Vec<usize> = (0..tris.len()).filter(|&k| inside(&tris[k], x, y)).collect();
+        let has = |t: &[usize; 3], a: usize, b: usize| (0..3).any(|j| (t[j] == a && t[(j + 1) % 3] == b) || (t[j] == b && t[(j + 1) % 3] == a));
+        let mut ring: Vec<(usize, usize)> = Vec::new();
+        for &k in &bad {
+            let t = tris[k];
+            for j in 0..3 {
+                let (a, b) = (t[j], t[(j + 1) % 3]);
+                if !bad.iter().any(|&o| o != k && has(&tris[o], a, b)) { ring.push((a, b)); }
+            }
+        }
+        for &k in bad.iter().rev() { tris.swap_remove(k); }
+        tris.extend(ring.into_iter().map(|(a, b)| [a, b, i]));
+    }
+    tris.retain(|t| t.iter().all(|&v| v < n));
+    tris
 }

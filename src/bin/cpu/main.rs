@@ -34,6 +34,8 @@ mod searchbox;
 mod watch;
 mod tagw;
 mod tagedit;
+mod discord;
+mod tip;
 use library::Library;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -510,10 +512,9 @@ unsafe fn decode_fill(wic: &IWICImagingFactory, bytes: &[u8], w: u32, h: u32, fo
     conv.CopyPixels(&rc, w * 4, &mut buf).ok()?;
     ts::Pixmap::from_vec(buf, ts::IntSize::from_wh(w, h)?)
 }
-/// What a pooled decode is for: a grid cover, a round picture (key, px), an artist's backdrop at the band's size, the
-/// cover an artist's colour is taken from.
+/// What a pooled decode is for: a grid cover, or a round picture (key, px).
 #[derive(Clone, Copy)]
-pub(crate) enum Want { Tile(u64), Thumb(u64, u32), Backdrop(u64, u32, u32), Hue(u64) }
+pub(crate) enum Want { Tile(u64), Thumb(u64, u32) }
 /// How a pooled job decodes its file: to w×h (decode_at), or cover-fit and cropped (decode_fill).
 #[derive(Clone, Copy)]
 pub(crate) enum Dec { At(u32, u32), Fill(u32, u32, f32) }
@@ -562,23 +563,6 @@ impl DecodePool {
         while got < n { match self.done.recv() { Ok((i, px)) => { out[i] = px; got += 1; } Err(_) => break } }
         out
     }
-}
-/// The mockup's coverColor: the cover's average, weighted toward saturated pixels, as a calm mid tone (hsl l .30).
-unsafe fn cover_color(wic: &IWICImagingFactory, bytes: &[u8]) -> u32 {
-    match decode_at(wic, bytes, 24, 24) { Some(p) => color_of(&p), None => 0x2a2f3a }
-}
-/// cover_color's sum over the cover at 24×24.
-fn color_of(p: &ts::Pixmap) -> u32 {
-    let (mut r, mut g, mut b, mut w) = (0f32, 0f32, 0f32, 0f32);
-    for px in p.data().chunks_exact(4) {
-        let (pr, pg, pb) = (px[2] as f32, px[1] as f32, px[0] as f32);
-        let (mx, mn) = (pr.max(pg).max(pb), pr.min(pg).min(pb));
-        let wt = 0.15 + if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
-        r += pr * wt; g += pg * wt; b += pb * wt; w += wt;
-    }
-    let (h, s, _) = rgb_to_hsl(r / w, g / w, b / w);
-    let (r, g, b) = hsl_to_rgb(h, s.min(0.42), 0.30);
-    (r as u32) << 16 | (g as u32) << 8 | b as u32
 }
 
 /// `grid` enlarged `g` times (bilinear) into `img`, in bands of rows drawn side by side on a few threads. Each band is
@@ -691,7 +675,7 @@ enum Click {
     SearchClear, Sug(u8), RecentDel(u8), SugPanel, UseMusic, GenreRow(u64), GenrePlay(u64), AutoDj,
     TagField(u8), TagCover(u8), TagSave, TagCancel, // the tag editor's field, cover buttons (0 change, 1 remove), Save, Cancel // the search box's ×, a suggestion, a recent search's ×, the suggestions' surface
     // Tile: an album and its rank in the grid's list
-    Tile(u64, u64), PanelClose, PanelPlay(u64), Track(u64, u64, u8), ArtistRow(u64), ArtistPlay(u64),
+    Tile(u64, u64), PanelClose, PanelPlay(u64), Track(u64, u64, u8), ArtistRow(u64), ArtistPlay(u64), ArtistShuffle(u64),
     SideClose, Toggle(u8), Pick(u8), DropItem(u8), EqOn, CtxItem(usize), AddFolder, RemoveFolder(u8), Rescan, ChooseBg, EqReset, EqBand(u8), QueueRow(u64), Goto, Folder(u64), Lyric(u32),
     Prev, PlayPause, Next, Heart, Star(u8), Seek, Vol, Mute, Shuffle, Repeat, Lyrics, Queue, EqPane,
     Thumb(Region),
@@ -712,7 +696,7 @@ enum Act { Play, PlayNext, Queue, Album, Artist, Folder, AddTo, Unlist, Rename, 
 enum Dj { Similar, Library, Genre(String), Search(String) }
 
 /// bg: 0 the faceted texture, 1 plain, 2 a picture (bg_path); folders: the music folders the library is scanned from
-struct Prefs { gapless: bool, replay: usize, device: Option<String>, exclusive: bool, bg: u8, bg_path: String, folders: Vec<String> }
+struct Prefs { gapless: bool, replay: usize, device: Option<String>, exclusive: bool, bg: u8, bg_path: String, folders: Vec<String>, discord: bool }
 
 /// What's playing next. A list (an album, an artist), or the whole library shuffled — that one is a seeded
 /// permutation computed on demand, so shuffling 10M tracks costs no memory.
@@ -743,7 +727,7 @@ fn permute(i: u64, n: u64, seed: u64) -> u64 {
 
 struct PanelBg { album: u64, w: u32, h: u32, img: ts::Pixmap, avg: u32 }
 /// The artist page's header band: backdrop (or the artist's colour) fading into the page.
-struct Hero { artist: u64, w: u32, h: u32, img: ts::Pixmap, avg: u32, style: u8 }
+struct Hero { w: u32, h: u32, img: ts::Pixmap, avg: u32, style: u8 }
 /// The lyrics pane's motion: every line's top and height (laid out once per track and width), the scroll it glides
 /// with, and the change of current line it fades through.
 struct LyrAnim { track: u64, width: i32, tops: Vec<f32>, hs: Vec<f32>, off: f32, cur: Option<usize>, prev: Option<usize>, t: Instant, last: Instant }
@@ -785,8 +769,6 @@ struct App {
     strip: Option<(f32, f32)>, // DIPs: while a glide frame draws only the strip that scrolled in
     text_pool: Option<TextPool>, // started the first time a layer has several new strings at once
     pool: Option<DecodePool>, // started the first time a frame needs several covers at once
-    hue: HashMap<u64, u32>,     // an artist's cover colour (the band behind an artist without a backdrop)
-    backdrop: Option<(u64, u32, u32, ts::Pixmap)>, // an artist's backdrop decoded with the frame's covers, for ensure_hero
     small: HashMap<u64, ts::Pixmap>, // an album's cover at 8×8 (its panel's surface is made from it)
     warm: Option<Vec<usize>>, // the tabs the launch warm-up (timer 8) has still to draw, last first
     widths: RefCell<HashMap<(Vec<u16>, usize), f32>>, // text_w's answers (DIPs; the same at any scale)
@@ -877,6 +859,9 @@ struct App {
     stats: Option<Vec<u16>>, // RT_STATS=1 shows memory / CPU / frame times in the top bar (for measuring)
     cpu_last: (u64, Instant),
     pl: playlists::PlState, // the Playlists tab
+    tip: Option<tip::Tip>, tip_pt: (f32, f32), tip_gone: Option<Instant>, // the tooltip on show, where the pointer rests, when the last one went
+    cuts: Vec<((f32, f32, f32, f32), Vec<u16>)>, page_cuts: Vec<((f32, f32, f32, f32), Vec<u16>)>, // lines drawn cut short (their boxes), for tooltips
+    discord: discord::Presence, discord_sent: Option<Option<(u64, i64)>>, // Discord's status, and what it was last told (track, start ms)
 }
 
 fn thousands<T: std::fmt::Display>(n: T) -> String {
@@ -923,21 +908,23 @@ impl App {
         let env = |k: &str| std::env::var(k).ok();
         let mut app = App {
             ic: icons::icons(), hwnd, s, w: pw as f32 / s, h: ph as f32 / s, dw, wic, canvas, scratch, sprites: HashMap::new(), sprite_gen: 0, gamma, fonts, facets: Vec::new(), facets_w: 0.0, icon: Vec::new(), brand_w: 0.0,
-            lib, tiles: HashMap::new(), thumbs: HashMap::new(), frame: 0, prefetch: Vec::new(), prefetch_px: 0, playing_px: None, art_job: Default::default(), art_req: (u64::MAX, 0), panel_bg: None, hero: None, bg_grey: None, strip: None, warm: None, text_pool: None, widths: RefCell::default(), caps: RefCell::default(), pool: None, hue: HashMap::new(), backdrop: None, small: HashMap::new(), icon_sprites: RefCell::default(), shape_sprites: RefCell::default(), strip_pad: 0, text_clip: None, text_clip_x: None, marquee: (u64::MAX, Instant::now()), under: Vec::new(), drawn: None,
+            lib, tiles: HashMap::new(), thumbs: HashMap::new(), frame: 0, prefetch: Vec::new(), prefetch_px: 0, playing_px: None, art_job: Default::default(), art_req: (u64::MAX, 0), panel_bg: None, hero: None, bg_grey: None, strip: None, warm: None, text_pool: None, widths: RefCell::default(), caps: RefCell::default(), pool: None, small: HashMap::new(), icon_sprites: RefCell::default(), shape_sprites: RefCell::default(), strip_pad: 0, text_clip: None, text_clip_x: None, marquee: (u64::MAX, Instant::now()), under: Vec::new(), drawn: None,
             tab: env("RT_TAB").and_then(|v| v.parse().ok()).unwrap_or(0), sort: 0, open: env("RT_OPEN").and_then(|v| v.parse().ok()).or(if bench { Some(alb) } else { None }), reveal: true, show_panel: false, tile_hold: None,
-            art_sel: None, gen_sel: env("RT_GENRE").and_then(|v| v.parse().ok()), art_alb: env("RT_ARTALB").and_then(|v| v.parse().ok()), folder: env("RT_FOLDER").and_then(|v| v.parse().ok()).unwrap_or(0), list_reveal: true, pos: [0; 4], target: [0; 4], anim_t: Instant::now(), scrollers: Vec::new(), goto: None, goto_row: None,
+            art_sel: env("RT_ARTSEL").and_then(|v| v.parse().ok()), gen_sel: env("RT_GENRE").and_then(|v| v.parse().ok()), art_alb: env("RT_ARTALB").and_then(|v| v.parse().ok()), folder: env("RT_FOLDER").and_then(|v| v.parse().ok()).unwrap_or(0), list_reveal: true, pos: [0; 4], target: [0; 4], anim_t: Instant::now(), scrollers: Vec::new(), goto: None, goto_row: None,
             query: Vec::new(), sq: library::Query::default(), caret: 0, focus: false, caret_on: true, sb: searchbox::SearchState::new(),
             pane: match env("RT_PANE").as_deref() { Some("lyrics") => Some(Pane::Lyrics), Some("queue") => Some(Pane::Queue), Some("eq") => Some(Pane::Eq), Some("keys") => Some(Pane::Keys), Some("about") => Some(Pane::About), _ => None },
             menu: env("RT_MENU").is_some(),
             queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, pending_open: Vec::new(), scan_again: false, out_drag: None, card_art: None, win_title: u64::MAX,
             tick_ms: 250, lyr: LyrAnim::default(), artist_style: match env("RT_ARTIST").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, top_style: match env("RT_TOPBAR").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, tab_style: match env("RT_TABS").as_deref() { Some("b") => 1, Some("c") => 2, Some("d") => 3, _ => 0 }, bar_style: match env("RT_PLAYBAR").as_deref() { Some("a") => 0, Some("c") => 2, _ => 1 }, wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
             au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
-            eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new() },
+            eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false },
             rng: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)) | 1,
             lyrics: None, lyric_line: None,
             hits: Vec::new(), page_hits: Vec::new(), paging: false, full_gen: 0, scroll_ms: 0.0, tab_x: Vec::new(), head_w: (0.0, 0.0, 0.0, 0.0), hot: Hot::None, tracking: false, live: false, drag: None,
             full_ms: 0.0, prof: Vec::new(), bar_ms: 0.0, stats: env("RT_STATS").map(|_| Vec::new()), cpu_last: (cpu_time(), Instant::now()),
             pl: playlists::PlState::new(),
+            discord: discord::Presence::default(), discord_sent: None,
+            tip: None, tip_pt: (-1.0, -1.0), tip_gone: None, cuts: Vec::new(), page_cuts: Vec::new(),
         };
         if let Some(q) = env("RT_QUERY") {
             app.query = w16(&q); app.caret = app.query.len();
@@ -1123,8 +1110,7 @@ impl App {
     fn content_w(&self) -> f32 { self.w - if self.pane.is_some() { SIDE_W } else { 0.0 } }
     fn cur(&self) -> u64 { self.queue.get(self.qi).unwrap_or(0) }
     fn cur_album(&self) -> u64 { self.lib.track(self.cur()).album }
-    /// The playing track is on one of an artist's albums / of a genre's (its play button pauses and resumes then).
-    fn artist_here(&self, a: u64) -> bool { self.lib.rank(library::List::ArtistAlbums(a), self.cur_album()).is_some() }
+    /// The playing track is on one of a genre's albums (its play button pauses and resumes then).
     fn genre_here(&self, g: u64) -> bool { self.lib.rank(library::List::GenreAlbums(g), self.cur_album()).is_some() }
     /// A dropdown is open in this window (not the settings window's).
     fn main_drop(&self) -> bool { self.drop.as_ref().is_some_and(|d| !d.settings) }
@@ -1185,8 +1171,6 @@ impl App {
             match (w, img) {
                 (Want::Tile(al), Some(img)) => { self.tiles.insert(al, Cover { img, draft: live, used: f }); }
                 (Want::Thumb(key, px), Some(img)) => { self.thumbs.insert((key, px), Cover { img, draft: false, used: f }); }
-                (Want::Backdrop(a, bw, bh), Some(img)) => self.backdrop = Some((a, bw, bh, img)),
-                (Want::Hue(a), img) => { if self.hue.len() >= 4096 { self.hue.clear(); } self.hue.insert(a, img.map_or(0x2a2f3a, |p| color_of(&p))); }
                 _ => {} // unreadable: the drawing code tries once more and draws its placeholder, as before
             }
         }
@@ -1399,6 +1383,7 @@ impl App {
     }
     /// Draw a layer's text (cached, or straight mid-drag) and empty the list.
     unsafe fn flush(&mut self, texts: &mut Vec<Text>) {
+        self.note_cuts(texts);
         if self.live { self.draw_texts(texts); } else { self.draw_texts_cached(texts); }
         texts.clear();
     }
@@ -1478,11 +1463,13 @@ impl App {
     unsafe fn render(&mut self) -> Result<()> {
         if IsIconic(self.hwnd).as_bool() { return Ok(()); } // nothing to show while minimized
         self.sync_audio();
+        self.presence_sync();
         let t0 = Instant::now();
         self.frame = self.frame.wrapping_add(1);
         self.sprite_gen = self.sprite_gen.wrapping_add(1);
         self.full_gen = self.sprite_gen;
         self.hits.clear();
+        self.cuts.clear();
         self.measure_top();
         let mut prof: Vec<(&'static str, f32)> = Vec::new();
         let mut tk = Instant::now();
@@ -1506,6 +1493,7 @@ impl App {
         if self.ctx.is_some() { self.draw_ctx(&mut texts); self.flush(&mut texts); }
         if self.main_drop() { self.draw_drop(&mut texts); self.flush(&mut texts); }
         if self.tags.is_some() { self.draw_tags(&mut texts); self.flush(&mut texts); }
+        if self.tip.is_some() { self.draw_tip(0.0); }
         self.forget(false);
         prof.push(("rest", tk.elapsed().as_secs_f32() * 1000.0));
         self.prof = prof;
@@ -1518,6 +1506,7 @@ impl App {
     /// The page layer alone (its hits are kept apart, so a scroll can redraw just this): content, scrollbars.
     unsafe fn draw_page(&mut self) {
         self.page_hits.clear();
+        self.page_cuts.clear();
         self.scrollers.retain(|s| s.region == Region::Side);
         self.prefetch.clear();
         self.paging = true;
@@ -1537,8 +1526,9 @@ impl App {
     /// untouched either way. Returns the pixels to repaint.
     unsafe fn render_scroll(&mut self) -> RECT {
         if IsIconic(self.hwnd).as_bool() { return RECT::default(); }
-        // (an open dropdown lies over the page: moving the page's pixels would take it along)
-        if self.sug_visible() || self.tags.is_some() || self.main_drop() { let _ = self.render(); return RECT { left: 0, top: 0, right: self.canvas.w as i32, bottom: self.canvas.h as i32 }; }
+        // a tooltip or an open dropdown would move with the page: a tooltip goes, and the frame is drawn whole
+        let had_tip = self.tip.take().is_some();
+        if had_tip || self.sug_visible() || self.tags.is_some() || self.main_drop() { let _ = self.render(); return RECT { left: 0, top: 0, right: self.canvas.w as i32, bottom: self.canvas.h as i32 }; }
         let t0 = Instant::now();
         self.frame = self.frame.wrapping_add(1);
         self.sprite_gen = self.sprite_gen.wrapping_add(1);
@@ -1649,7 +1639,9 @@ impl App {
         let keep = (self.tab, self.pos, self.target, take(&mut self.hits), take(&mut self.page_hits), take(&mut self.scrollers), take(&mut self.prefetch), self.prefetch_px,
             self.drawn, take(&mut self.under), take(&mut self.tab_x), self.head_w, self.brand_w, self.hero.take(), self.panel_bg.take());
         self.tab = i;
+        let cuts = (take(&mut self.cuts), take(&mut self.page_cuts));
         let _ = self.render();
+        (self.cuts, self.page_cuts) = cuts;
         (self.tab, self.pos, self.target, self.hits, self.page_hits, self.scrollers, self.prefetch, self.prefetch_px, self.drawn, self.under, self.tab_x, self.head_w, self.brand_w) =
             (keep.0, keep.1, keep.2, keep.3, keep.4, keep.5, keep.6, keep.7, keep.8, keep.9, keep.10, keep.11, keep.12);
         // the page on show keeps its own header band and panel surface (single slots: the warmed tab's are dropped)
@@ -1971,6 +1963,24 @@ impl App {
         if was.as_ref().map(|w| w.4) != Some(now.4) { self.au.send(audio::Cmd::Gapless(now.4)); }
         if was.as_ref().map(|w| (w.5.clone(), w.6)) != Some((now.5.clone(), now.6)) { self.au.set_output(now.5.clone(), now.6); }
     }
+    /// Discord's status follows what plays: the track and where it is while playing, nothing while paused or stopped
+    /// or when it's turned off. Told only when that changes (a seek moves the start by more than a moment).
+    fn presence_sync(&mut self) {
+        let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) - (self.pos_s as f64 * 1000.0) as i64;
+        let key = (self.prefs.discord && self.playing).then(|| (self.cur(), start));
+        match (&self.discord_sent, key) {
+            (Some(Some((t0, s0))), Some((t, s))) if *t0 == t && (s - s0).abs() < 2000 => return,
+            (Some(None), None) => return,
+            _ => {}
+        }
+        self.discord_sent = Some(key);
+        let now = key.map(|(t, s)| {
+            let tr = self.lib.track(t);
+            let al = self.lib.album(tr.album);
+            discord::Now { title: tr.title.clone(), artist: tr.artist.clone(), album: al.title.clone(), album_artist: al.artist.clone(), start_ms: s, end_ms: s + (tr.secs as f64 * 1000.0) as i64 }
+        });
+        self.discord.set(now);
+    }
     /// What a launch picks up again: settings, volume, the equalizer, repeat/shuffle, the tab, the queue and where in it.
     fn save_session(&self) {
         let q = match &self.queue { Queue::List(v) => format!("L{}", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")), Queue::All { n, seed } => format!("A{n},{seed}") };
@@ -1979,7 +1989,7 @@ impl App {
         self.lib.save_state(&[
             ("vol", self.vol.to_string()), ("muted", (self.muted as u8).to_string()), ("eq", eq), ("eq_on", (self.eq_on as u8).to_string()),
             ("gapless", (p.gapless as u8).to_string()), ("replay", p.replay.to_string()), ("device", p.device.clone().unwrap_or_default()),
-            ("exclusive", (p.exclusive as u8).to_string()), ("bg", p.bg.to_string()), ("bg_path", p.bg_path.clone()), ("folders", p.folders.join("\n")),
+            ("exclusive", (p.exclusive as u8).to_string()), ("bg", p.bg.to_string()), ("bg_path", p.bg_path.clone()), ("folders", p.folders.join("\n")), ("discord", (p.discord as u8).to_string()),
             ("repeat", self.repeat.to_string()), ("shuffle", (self.shuffle as u8).to_string()), ("tab", self.tab.to_string()),
             ("autodj", (self.autodj as u8).to_string()), ("dj", match &self.dj { Dj::Similar => "similar".to_string(), Dj::Library => "library".into(), Dj::Genre(g) => format!("genre:{g}"), Dj::Search(q) => format!("search:{q}") }),
             ("queue", q), ("qi", self.qi.to_string()), ("pos", self.pos_s.to_string()),
@@ -1999,6 +2009,7 @@ impl App {
         if let Some(v) = num("replay") { self.prefs.replay = (v as usize).min(REPLAY.len() - 1); }
         self.prefs.device = get("device").filter(|d| !d.is_empty());
         self.prefs.exclusive = flag("exclusive", false);
+        self.prefs.discord = flag("discord", false);
         self.prefs.bg = num("bg").map_or(if flag("texture", true) { 0 } else { 1 }, |v| (v as u8).min(2));
         self.prefs.bg_path = get("bg_path").unwrap_or_default();
         self.prefs.folders = get("folders").map(|v| v.split('\n').filter(|x| !x.is_empty()).map(String::from).collect()).unwrap_or_default();
@@ -2111,15 +2122,19 @@ impl App {
                 if self.genre_here(g) { self.toggle_play(); } else { let t = self.lib.genre_tracks(g); self.play_list(t, 0); }
             }
             Click::ArtistRow(i) => { if self.art_sel != Some(i) { self.art_alb = None; self.jump(Region::Detail, 0); } self.art_sel = Some(i); }
-            Click::ArtistPlay(i) => {
-                if self.artist_here(i) { self.toggle_play(); } else {
-                    let n = self.lib.count(library::List::ArtistAlbums(i));
-                    let ids: Vec<u64> = self.lib.ids(library::List::ArtistAlbums(i), 0, n).into_iter().flat_map(|a| self.lib.album_tracks(a)).collect();
-                    self.play_list(ids, 0);
-                }
+            Click::ArtistPlay(i) | Click::ArtistShuffle(i) => {
+                let n = self.lib.count(library::List::ArtistAlbums(i));
+                let ids: Vec<u64> = self.lib.ids(library::List::ArtistAlbums(i), 0, n).into_iter().flat_map(|a| self.lib.album_tracks(a)).collect();
+                // Shuffle: shuffle turned on, starting anywhere (play_list spreads the rest out after it)
+                let at = if matches!(c, Click::ArtistShuffle(_)) && !ids.is_empty() {
+                    self.shuffle = true;
+                    self.rng ^= self.rng << 13; self.rng ^= self.rng >> 7; self.rng ^= self.rng << 17;
+                    (self.rng % ids.len() as u64) as usize
+                } else { 0 };
+                self.play_list(ids, at);
             }
             Click::SideClose => self.pane = None,
-            Click::Toggle(k) => { let p = &mut self.prefs; match k { 0 => p.gapless ^= true, 2 => p.exclusive ^= true, _ => {} } }
+            Click::Toggle(k) => { let p = &mut self.prefs; match k { 0 => p.gapless ^= true, 2 => p.exclusive ^= true, 3 => p.discord ^= true, _ => {} } self.presence_sync(); }
             Click::Pick(k) => self.open_pick(k),
             Click::EqOn => self.eq_on ^= true,
             Click::EqReset => self.eq = [0; 10],
@@ -2428,6 +2443,7 @@ const F_BADGE: usize = 13; // 9.5 bold (repeat-one's "1")
 const F_SMALL12: usize = 14; // 12 (settings notes, menu shortcuts)
 #[allow(dead_code)]
 const F_SEMI: usize = 15; // 12.5 semibold
+const F_HERO: usize = 17; // 30 semibold (the artist's name in their header)
 unsafe fn make_fonts(dw: &IDWriteFactory) -> Result<Vec<Fmt>> {
     let n = DWRITE_FONT_WEIGHT_NORMAL; let sb = DWRITE_FONT_WEIGHT_SEMI_BOLD;
     let wrapped = |size: f32, line: f32| -> Result<Fmt> {
@@ -2453,6 +2469,7 @@ unsafe fn make_fonts(dw: &IDWriteFactory) -> Result<Vec<Fmt>> {
         fmt(dw, 13.5, n)?, fmt(dw, 12.5, n)?, fmt(dw, 13.5, sb)?, fmt(dw, 12.5, sb)?, fmt(dw, 19.0, sb)?, fmt(dw, 13.5, n)?,
         fmt(dw, 20.0, sb)?, fmt(dw, 26.0, sb)?, wrapped(13.5, 19.5)?, wrapped(14.5, 24.0)?, fmt(dw, 14.0, sb)?, fmt(dw, 12.0, sb)?,
         fmt(dw, 11.0, n)?, fmt(dw, 9.5, DWRITE_FONT_WEIGHT_BOLD)?, fmt(dw, 12.0, n)?, fmt(dw, 12.5, sb)?, centred(14.5, 24.0)?,
+        fmt(dw, 30.0, sb)?,
     ])
 }
 
@@ -2577,14 +2594,15 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     let (dx, dy) = (x as f32 / a.s, y as f32 / a.s);
                     let Some(d) = a.drag else {
                         let hot = a.hover(dx, dy);
-                        return if hot != a.hot { a.hot = hot; Paint::Redraw } else { Paint::Nothing };
+                        let tip_gone = a.tip_move(dx, dy);
+                        return if hot != a.hot { a.hot = hot; Paint::Redraw } else if tip_gone { Paint::All } else { Paint::Nothing };
                     };
                     let t = Instant::now();
                     if a.drag_log.3.is_none() { a.drag_log = (0, 0, 0.0, Some(t)); }
                     a.drag_to(dx, dy);
                     let p = match d {
                         Drag::Thumb(r, _) if r != Region::Side => Paint::Area(a.render_scroll()), // the page area only
-                        Drag::Seek | Drag::Vol => { a.sync_audio(); a.render_bar(); Paint::Area(a.bar_rect()) } // the play bar only
+                        Drag::Seek | Drag::Vol => { a.sync_audio(); a.bar_frame(); Paint::Area(a.bar_rect()) } // the play bar only
                         _ => { let _ = a.render(); Paint::All }
                     };
                     let ms = t.elapsed().as_secs_f32() * 1000.0;
@@ -2600,12 +2618,13 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             0x02A3 => { // WM_MOUSELEAVE
-                let changed = with_app(|a| { a.tracking = false; if a.hot != Hot::None && a.drag.is_none() { a.hot = Hot::None; true } else { false } });
+                let changed = with_app(|a| { a.tracking = false; let gone = a.tip_hide(); if a.hot != Hot::None && a.drag.is_none() { a.hot = Hot::None; true } else { if gone { repaint(hwnd); } false } });
                 redraw(hwnd, changed);
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = xy(lp);
+                if with_app(|a| a.tip_hide()) == Some(true) { repaint(hwnd); }
                 SetCapture(hwnd);
                 let changed = with_app(|a| a.press(x as f32 / a.s, y as f32 / a.s));
                 redraw(hwnd, changed);
@@ -2672,6 +2691,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
+                if with_app(|a| a.tip_hide()) == Some(true) { repaint(hwnd); } // it would scroll with the page
                 // the wheel closes an open dropdown (or the suggestions) and scrolls nothing; the tag editor keeps the page
                 // put under it
                 if with_app(|a| if a.sug_visible() { a.sb.shut = true; let _ = a.render(); true } else if a.main_drop() { a.drop = None; a.hot = Hot::None; let _ = a.render(); true } else { a.tags.is_some() }) == Some(true) { repaint(hwnd); return LRESULT(0); }
@@ -2702,6 +2722,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if with_app(|a| a.tip_hide()) == Some(true) { repaint(hwnd); }
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 let changed = with_app(|a| a.key(wp.0 as u16, ctrl));
                 if changed == Some(true) { with_app(|a| { if a.focus { SetTimer(hwnd, 5, 530, None); } }); }
@@ -2731,12 +2752,14 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                             let ms = ((1000.0 * a.cur_secs().max(1.0) / ((r - l) * a.s).max(1.0)) as u32).clamp(16, 250);
                             if ms != a.tick_ms { a.tick_ms = ms; let _ = SetTimer(hwnd, 2, ms, None); }
                             let changed = a.tick();
+                            a.presence_sync();
                             let lyr = a.pane == Some(Pane::Lyrics) && a.lyric_index() != a.lyric_line;
-                            if changed || lyr { let _ = a.render(); None } else { a.render_bar(); Some(a.bar_rect()) }
+                            if changed || lyr { let _ = a.render(); None } else { a.bar_frame(); Some(a.bar_rect()) }
                         });
                         match r { Some(Some(r)) => { let _ = InvalidateRect(hwnd, Some(&r), false); } _ => repaint(hwnd) }
                     }
                     12 => { let _ = KillTimer(hwnd, 12); with_app(|a| a.start_scan()); }
+                    tip::TIP_TIMER => { if with_app(|a| a.tip_fire()) == Some(true) { repaint(hwnd); } }
                     9 => {
                         // a scan's progress in the settings window, and on the welcome screen of an empty library
                         if with_app(|a| { a.render_settings(); a.lib.n_tracks == 0 && { let _ = a.render(); true } }) == Some(true) { repaint(hwnd); }
@@ -2748,7 +2771,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     }
                     10 => {
                         // a too-long title sliding: only the play bar
-                        let r = with_app(|a| { a.render_bar(); a.bar_rect() });
+                        let r = with_app(|a| { a.bar_frame(); a.bar_rect() });
                         if let Some(r) = r { let _ = InvalidateRect(hwnd, Some(&r), false); }
                     }
                     8 => {
@@ -2817,6 +2840,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if with_app(|a| a.main_drop() && { a.drop = None; a.hot = Hot::None; let _ = a.render(); true }) == Some(true) { repaint(hwnd); }
             }
             0x0205 => { // WM_RBUTTONUP: the right-click menu for rows and covers
+                if with_app(|a| a.tip_hide()) == Some(true) { repaint(hwnd); }
                 let (x, y) = xy(lp);
                 let changed = with_app(|a| a.open_ctx(x as f32 / a.s, y as f32 / a.s));
                 redraw(hwnd, changed);
@@ -2964,6 +2988,29 @@ fn main() -> Result<()> {
             if let Some((x, y)) = std::env::var("RT_CTX").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))) { app.open_ctx(x, y); app.hot = Hot::Ctx(1); let _ = app.render(); }
             // RT_DROP=1 opens the Sort dropdown (its second choice under the pointer)
             if std::env::var("RT_DROP").is_ok() { app.click(Click::Sort); app.hot = Hot::Drop(1); let _ = app.render(); }
+            // RT_TIP=x,y (DIPs): the pointer rests there: its tooltip, then the play bar's own redraw over it, checked
+            // against a full frame (the bar must put the tooltip back, not paint over it)
+            if let Some((x, y)) = std::env::var("RT_TIP").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))) {
+                app.tracking = true;
+                let _ = app.tip_move(x, y);
+                let shown = app.tip_fire();
+                println!("  tip at {x},{y}: {}", app.tip.as_ref().map_or("(none)".to_string(), |t| format!("{:?}", t.text)));
+                if shown {
+                    let full = app.canvas.bytes().to_vec();
+                    for _ in 0..5 { app.bar_frame(); }
+                    let n = app.canvas.bytes().iter().zip(&full).filter(|(a, b)| a != b).count();
+                    println!("  5 play-bar redraws vs the full frame: {n} bytes differ");
+                }
+            }
+            // RT_SETBODY=<scroll DIPs>: the settings window's contents drawn over the frame instead (its own window isn't captured)
+            if let Some(sc) = std::env::var("RT_SETBODY").ok().and_then(|v| v.parse::<f32>().ok()) {
+                let (w, h) = (app.canvas.w as f32, app.canvas.h as f32);
+                if let Some(r) = ts::Rect::from_ltrb(0.0, 0.0, w, h) { app.pm().fill_rect(r, &paint(PAGE, false), ts::Transform::identity(), None); }
+                let mut t = Vec::new();
+                let (lx, rx) = (28.0, app.w - 28.0);
+                app.settings_body(&mut t, lx, rx, 8.0 - sc);
+                app.flush(&mut t);
+            }
             if let Ok(f) = std::env::var("RT_SHOT") { let _ = std::fs::write(&f, app.canvas.bytes()); println!("  frame {}x{} -> {f}", app.canvas.w, app.canvas.h); }
             let t = Instant::now(); for _ in 0..n { app.render_bar(); } let bar = t.elapsed().as_secs_f32() * 1000.0 / n as f32;
             let (mut scroll, mut idle) = (0.0f32, 0.0f32);

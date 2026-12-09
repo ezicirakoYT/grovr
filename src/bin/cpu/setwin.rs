@@ -63,6 +63,7 @@ impl App {
         std::mem::swap(&mut self.canvas, &mut sw.canvas);
         let (w0, h0, s0) = (self.w, self.h, self.s);
         let hits0 = std::mem::take(&mut self.hits);
+        let cuts0 = std::mem::take(&mut self.cuts); // the settings' lines aren't the window's
         let (strip0, clip0, paging0) = (self.strip.take(), self.text_clip.take(), self.paging);
         self.paging = false;
         self.s = sw.s;
@@ -82,6 +83,7 @@ impl App {
         std::mem::swap(&mut self.canvas, &mut sw.canvas);
         (self.w, self.h, self.s) = (w0, h0, s0);
         self.hits = hits0;
+        self.cuts = cuts0;
         (self.strip, self.text_clip, self.paging) = (strip0, clip0, paging0);
         let _ = InvalidateRect(sw.hwnd, None, false);
         self.setwin = Some(sw);
@@ -183,7 +185,7 @@ impl App {
         self.au.sh.track.store(cur, std::sync::atomic::Ordering::Relaxed);
         if self.gen != 0 && next_path.is_some() { self.send_next(); }
         // nothing from the old library stays on screen
-        self.tiles.clear(); self.thumbs.clear(); self.prefetch.clear(); self.hue.clear(); self.small.clear(); self.backdrop = None;
+        self.tiles.clear(); self.thumbs.clear(); self.prefetch.clear(); self.small.clear();
         self.panel_bg = None; self.hero = None; self.playing_px = None; self.art_req = (u64::MAX, 0); self.win_title = u64::MAX; self.card_art = None; self.lyrics = None; self.drawn = None;
         self.open = None; self.art_sel = None; self.art_alb = None; self.folder = 0; self.selected.clear(); self.anchor = None;
         for i in 0..4 { self.pos[i] = 0; self.target[i] = 0; }
