@@ -26,6 +26,8 @@ pub struct Icons {
     pub heart_fill: Icon, pub disc: Icon, pub close16: Icon, pub folder: Icon, pub note: Icon,
     // an artist without a picture of their own: a head and shoulders
     pub person: Icon,
+    // an Up next row being moved: three short lines, the handle it is held by
+    pub grip: Icon,
 }
 
 pub fn icons() -> Icons {
@@ -59,6 +61,7 @@ pub fn icons() -> Icons {
         close16: stroke("M4 4l8 8M12 4l-8 8", 1.5, 16.0),
         note: stroke("M9 17.5V6.5l10-2.2v11", 1.1, 24.0).with(circle(6.8, 17.5, 2.2, Some(1.1), 24.0)).with(circle(16.8, 15.3, 2.2, Some(1.1), 24.0)),
         folder: stroke("M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z", 1.1, 24.0),
+        grip: stroke("M5 7.5h14M5 12h14M5 16.5h14", 1.6, 24.0).no_round_join(),
     }
 }
 

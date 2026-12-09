@@ -683,7 +683,7 @@ enum Click {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Drag { Seek, Vol, Eq(u8), Thumb(Region, f32), Rows, Text }
+enum Drag { Seek, Vol, Eq(u8), Thumb(Region, f32), Rows, Text, Queue }
 
 /// The right-click menu: where it opens, its items, the tracks it acts on, the album they're from, and whether it's a
 /// whole album (a cover) rather than chosen rows.
@@ -853,6 +853,7 @@ struct App {
     tracking: bool,
     live: bool,
     drag: Option<Drag>,
+    qdrag: Option<side::QDrag>, // an Up next row held to be moved (Drag::Queue)
     full_ms: f32,
     prof: Vec<(&'static str, f32)>, // per-phase timings of the last full render (benchmark)
     bar_ms: f32,
@@ -920,7 +921,7 @@ impl App {
             eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false },
             rng: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)) | 1,
             lyrics: None, lyric_line: None,
-            hits: Vec::new(), page_hits: Vec::new(), paging: false, full_gen: 0, scroll_ms: 0.0, tab_x: Vec::new(), head_w: (0.0, 0.0, 0.0, 0.0), hot: Hot::None, tracking: false, live: false, drag: None,
+            hits: Vec::new(), page_hits: Vec::new(), paging: false, full_gen: 0, scroll_ms: 0.0, tab_x: Vec::new(), head_w: (0.0, 0.0, 0.0, 0.0), hot: Hot::None, tracking: false, live: false, drag: None, qdrag: None,
             full_ms: 0.0, prof: Vec::new(), bar_ms: 0.0, stats: env("RT_STATS").map(|_| Vec::new()), cpu_last: (cpu_time(), Instant::now()),
             pl: playlists::PlState::new(),
             discord: discord::Presence::default(), discord_sent: None,
@@ -2273,16 +2274,21 @@ impl App {
     /// Puts tracks after the playing one (Play next) or at the end. A shuffled library becomes a plain list from here.
     fn enqueue(&mut self, ids: Vec<u64>, next: bool) {
         if ids.is_empty() { return; }
-        let mut v = match &self.queue {
-            Queue::List(v) => v.clone(),
-            Queue::All { .. } => { let q: Vec<u64> = (self.qi..(self.qi + 1000).min(self.queue.len())).filter_map(|i| self.queue.get(i)).collect(); self.qi = 0; q }
-        };
+        let mut v = self.queue_vec(999);
         if v.is_empty() { self.queue = Queue::List(ids); self.qi = 0; self.playing = true; self.start(0.0); return; }
         let at = if next { (self.qi as usize + 1).min(v.len()) } else { v.len() };
         if let Some(u) = &mut self.unshuffled { u.extend(ids.iter().copied()); }
         v.splice(at..at, ids);
         self.queue = Queue::List(v);
         if self.gen != 0 { self.send_next(); }
+    }
+    /// The queue as a plain list to change: a shuffled library becomes the playing track and the `ahead` after it
+    /// (the playing one first). The caller puts it back.
+    fn queue_vec(&mut self, ahead: u64) -> Vec<u64> {
+        match &self.queue {
+            Queue::List(v) => v.clone(),
+            Queue::All { .. } => { let q: Vec<u64> = (self.qi..(self.qi + 1 + ahead).min(self.queue.len())).filter_map(|i| self.queue.get(i)).collect(); self.qi = 0; q }
+        }
     }
 
     /// Into a folder (or back up to one): its top, its own scroll.
@@ -2329,6 +2335,7 @@ impl App {
             Some(Click::Vol) => { self.drag = Some(Drag::Vol); self.drag_to(x, y); changed = true; }
             Some(Click::EqBand(i)) => { self.drag = Some(Drag::Eq(i)); self.drag_to(x, y); changed = true; }
             Some(Click::Thumb(r)) => { let ty = self.thumb(r).map(|t| t.0).unwrap_or(y); self.drag = Some(Drag::Thumb(r, y - ty)); }
+            Some(Click::QueueRow(i)) => self.queue_press(i, x, y),
             _ => {}
         }
         changed || pl
@@ -2340,6 +2347,7 @@ impl App {
             Drag::Vol => { let (l, r) = self.vol_span(); self.vol = ((x - l) / (r - l)).clamp(0.0, 1.0); self.muted = false; }
             Drag::Eq(i) => { if let Some((t, b)) = self.eq_span() { self.eq[i as usize] = ((0.5 - (y - t) / (b - t)) * 24.0).round().clamp(-12.0, 12.0) as i8; } }
             Drag::Rows => self.pl_drag_to(x, y),
+            Drag::Queue => self.queue_drag_to(x, y),
             Drag::Text => unsafe { self.q_drag(x) },
             Drag::Thumb(r, grab) => {
                 if let (Some(sc), Some((_, th))) = (self.scrollers.iter().find(|s| s.region == r), self.thumb(r)) {
@@ -2643,6 +2651,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         if slow > 30.0 { stall_log(format!("drag {d:?}: slowest frame {slow:.1} ms")); }
                         if matches!(d, Drag::Seek) { a.seek(a.pos_s); }
                         if matches!(d, Drag::Rows) && !a.pl_drop() { if let Some(c) = a.click_at(dx, dy) { a.click(c); } }
+                        if matches!(d, Drag::Queue) { a.queue_drop(); }
                         let _ = a.render(); return None;
                     }
                     let wb = a.win_button(dx, dy);
@@ -2760,6 +2769,11 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     }
                     12 => { let _ = KillTimer(hwnd, 12); with_app(|a| a.start_scan()); }
                     tip::TIP_TIMER => { if with_app(|a| a.tip_fire()) == Some(true) { repaint(hwnd); } }
+                    side::Q_HOLD_TIMER => {
+                        // an Up next row held long enough: it lifts, ready to be moved
+                        let _ = KillTimer(hwnd, side::Q_HOLD_TIMER);
+                        if with_app(|a| a.queue_lift() && { let _ = a.render(); true }) == Some(true) { repaint(hwnd); }
+                    }
                     9 => {
                         // a scan's progress in the settings window, and on the welcome screen of an empty library
                         if with_app(|a| { a.render_settings(); a.lib.n_tracks == 0 && { let _ = a.render(); true } }) == Some(true) { repaint(hwnd); }
@@ -3010,6 +3024,17 @@ fn main() -> Result<()> {
                 let (lx, rx) = (28.0, app.w - 28.0);
                 app.settings_body(&mut t, lx, rx, 8.0 - sc);
                 app.flush(&mut t);
+            }
+            // RT_QDRAG=<row>,<y> (with RT_PANE=queue) holds Up next's row (0: the one after the playing track) and moves
+            // the pointer to y (DIPs)
+            if let Some((k, y)) = std::env::var("RT_QDRAG").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<f32>().ok()?)))) {
+                let (qi, x) = (app.qi + 1 + k, app.w - SIDE_W + 60.0);
+                if let Some(r) = app.hits.iter().find(|h| h.1 == Click::QueueRow(qi)).map(|h| h.0) {
+                    let _ = app.press(x, r.1 + 16.0);
+                    app.queue_lift();
+                    app.drag_to(x, y);
+                    let _ = app.render();
+                }
             }
             if let Ok(f) = std::env::var("RT_SHOT") { let _ = std::fs::write(&f, app.canvas.bytes()); println!("  frame {}x{} -> {f}", app.canvas.w, app.canvas.h); }
             let t = Instant::now(); for _ in 0..n { app.render_bar(); } let bar = t.elapsed().as_secs_f32() * 1000.0 / n as f32;

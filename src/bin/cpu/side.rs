@@ -17,6 +17,14 @@ const DROP_MAX: f32 = 380.0; // the widest a dropdown gets (longer names end in 
 /// whether it's in the settings window.
 pub(crate) struct DropList { pub id: Click, pub items: Vec<String>, pub vals: Vec<String>, pub cur: usize, pub x: f32, pub y: f32, pub w: f32, pub hot: Option<usize>, pub settings: bool }
 
+const Q_ROW: f32 = 32.0; // an Up next row
+const Q_HOLD_MS: u32 = 300; // held this long (or moved), a row lifts to be moved
+pub(crate) const Q_HOLD_TIMER: usize = 14;
+/// An Up next row held to be moved. Rows are counted from the one after the playing track: the one held (`from`),
+/// the place it would go (`to`). The pointer's y now and at the press, and how far below the row's top it holds it;
+/// the playing track's place then (a change of track calls the move off); whether it has lifted yet.
+pub(crate) struct QDrag { from: u64, to: u64, x0: f32, y0: f32, y: f32, grab: f32, qi: u64, lifted: bool }
+
 impl App {
     fn side_x(&self) -> f32 { self.w - SIDE_W }
 
@@ -33,7 +41,7 @@ impl App {
             self.icon(&self.ic.close16, rx - 15.0, hy + 2.0, 15.0, T2);
             self.hit((rx - 22.0, hy - 4.0, 28.0, 28.0), Click::SideClose);
         }
-        let y = hy + 20.0 + 12.0;
+        let y = hy + 20.0 + 12.0; // (queue_span's top)
         match p {
             Pane::Lyrics => self.side_lyrics(texts, lx, rx, y, bottom),
             Pane::Queue => self.side_queue(texts, lx, rx, hy, y, bottom),
@@ -105,7 +113,8 @@ impl App {
         self.text_clip = clip;
     }
 
-    /// What plays next: virtualized (a shuffled library is millions of rows), double-click jumps there.
+    /// What plays next: virtualized (a shuffled library is millions of rows), double-click jumps there. A row held (or
+    /// dragged) lifts off the list with a grip on its left and follows the pointer; the others make room where it'd go.
     unsafe fn side_queue(&mut self, texts: &mut Vec<Text>, lx: f32, rx: f32, hy: f32, y0: f32, bottom: f32) {
         let n = self.queue.len().saturating_sub(self.qi + 1);
         // the total length is summed only for short queues (it would mean reading millions of rows otherwise)
@@ -114,22 +123,102 @@ impl App {
         texts.push(Text { s: w16(&label), font: F_BODY, r: (lx + 100.0, hy, rx, hy + 20.0), color: T2, right: true, spacing: false });
         if n == 0 { texts.push(Text { s: w16("Nothing queued."), font: F_BODY, r: (lx, y0, rx, y0 + 22.0), color: T2, right: false, spacing: false }); return; }
         let h = bottom - y0;
-        let step = self.fx(32.0);
+        let step = self.fx(Q_ROW);
         self.scroller(Region::Side, self.side_x(), y0, SIDE_W, h, n as Fx * step + self.fx(20.0));
         let v = grid::View { top: y0, bottom, pos: self.pos[Region::Side as usize], s: self.s };
         let (a, b) = v.span(0.0);
         let first = a.div_euclid(step).clamp(0, n as Fx) as u64;
         let last = (b.div_euclid(step) + 1).clamp(0, n as Fx) as u64;
-        for k in first..last {
-            let y = v.y(k as Fx * step);
-            if !v.inside(y, y + 32.0) { continue; }
+        let held = self.queue_held(n);
+        for slot in first..last {
+            let y = v.y(slot as Fx * step);
+            if !v.inside(y, y + Q_ROW) { continue; }
+            // with a row held: its gap, and the rest in order around it
+            let k = match held {
+                Some((_, to)) if slot == to => { self.rrect(lx - 12.0, y + 1.0, rx + 10.0, y + Q_ROW - 1.0, 6.0, 0x1a1a1a, 255); continue; }
+                Some((from, to)) => { let j = if slot < to { slot } else { slot - 1 }; if j < from { j } else { j + 1 } }
+                None => slot,
+            };
             let qi = self.qi + 1 + k;
             let Some(t) = self.queue.get(qi) else { continue };
             let tr = self.lib.track(t);
-            self.hit((lx, y, rx - lx, 32.0), Click::QueueRow(qi));
-            texts.push(Text { s: w16(&tr.title), font: F_BODY, r: (lx, y, rx - 50.0, y + 32.0), color: T1, right: false, spacing: false });
-            texts.push(Text { s: w16(&fmt_time(tr.secs)), font: F_BODY, r: (rx - 46.0, y, rx, y + 32.0), color: T2, right: true, spacing: false });
+            self.hit((lx, y, rx - lx, Q_ROW), Click::QueueRow(qi));
+            texts.push(Text { s: w16(&tr.title), font: F_BODY, r: (lx, y, rx - 50.0, y + Q_ROW), color: T1, right: false, spacing: false });
+            texts.push(Text { s: w16(&fmt_time(tr.secs)), font: F_BODY, r: (rx - 46.0, y, rx, y + Q_ROW), color: T2, right: true, spacing: false });
         }
+        if let Some((from, _)) = held { self.queue_card(texts, lx, rx, from); }
+    }
+
+    /// The held row, lifted under the pointer (kept inside the list): a raised surface with a soft shadow, the grip on
+    /// its left.
+    unsafe fn queue_card(&mut self, texts: &mut Vec<Text>, lx: f32, rx: f32, from: u64) {
+        let (Some(t), Some(y)) = (self.queue.get(self.qi + 1 + from), self.qdrag.as_ref().map(|d| self.queue_card_y(d))) else { return };
+        let (l, r) = (lx - 12.0, rx + 10.0);
+        self.flush(texts); // the rows' names go under it
+        for k in (1..=3).rev() {
+            let e = k as f32 * 2.5;
+            self.rrect(l - e * 0.5, y - e * 0.3 + 3.0, r + e * 0.5, y + Q_ROW + e + 2.0, 6.0 + e, 0x000000, 34);
+        }
+        self.rrect(l, y, r, y + Q_ROW, 6.0, 0x2a2a2a, 255);
+        self.icon(&self.ic.grip, lx - 7.0, y + (Q_ROW - 16.0) / 2.0, 16.0, T2);
+        let tr = self.lib.track(t);
+        texts.push(Text { s: w16(&tr.title), font: F_BODY, r: (lx + 16.0, y, rx - 50.0, y + Q_ROW), color: T1, right: false, spacing: false });
+        texts.push(Text { s: w16(&fmt_time(tr.secs)), font: F_BODY, r: (rx - 46.0, y, rx, y + Q_ROW), color: T2, right: true, spacing: false });
+    }
+    /// Up next's list: from under its title to the play bar.
+    fn queue_span(&self) -> (f32, f32) { (TOP + 20.0 + 20.0 + 12.0, self.h - BAR) }
+    /// The held row's top: under the pointer where it was taken, kept in the list (its shadow off the play bar).
+    fn queue_card_y(&self, d: &QDrag) -> f32 {
+        let (top, bottom) = self.queue_span();
+        (d.y - d.grab).clamp(top, (bottom - Q_ROW - 10.0).max(top))
+    }
+    /// The row being moved and the place it would go (rows after the playing track), while it's lifted.
+    fn queue_held(&self, n: u64) -> Option<(u64, u64)> {
+        let d = self.qdrag.as_ref().filter(|d| d.lifted && d.qi == self.qi && self.drag == Some(Drag::Queue))?;
+        (d.from < n).then(|| (d.from, d.to.min(n - 1)))
+    }
+    /// A press on an Up next row: held a moment (Q_HOLD_TIMER) or moved, it lifts to be moved.
+    pub(crate) fn queue_press(&mut self, qi: u64, x: f32, y: f32) {
+        let Some(top) = self.hits.iter().rev().find(|h| h.1 == Click::QueueRow(qi)).map(|h| h.0.1) else { return };
+        let Some(from) = qi.checked_sub(self.qi + 1) else { return };
+        self.qdrag = Some(QDrag { from, to: from, x0: x, y0: y, y, grab: y - top, qi: self.qi, lifted: false });
+        self.drag = Some(Drag::Queue);
+        unsafe { SetTimer(self.hwnd, Q_HOLD_TIMER, Q_HOLD_MS, None); }
+    }
+    /// The row was held long enough: it lifts where it is. True when the frame must be redrawn.
+    pub(crate) fn queue_lift(&mut self) -> bool {
+        if self.drag != Some(Drag::Queue) { return false; }
+        match &mut self.qdrag { Some(d) if !d.lifted => { d.lifted = true; true } _ => false }
+    }
+    /// The pointer moved with a row held: past a few DIPs it lifts; the place under the row's middle is where it'd go.
+    /// Near the list's ends it scrolls.
+    pub(crate) fn queue_drag_to(&mut self, x: f32, y: f32) {
+        let Some(d) = &mut self.qdrag else { return };
+        d.y = y;
+        if !d.lifted {
+            if (x - d.x0).hypot(y - d.y0) < 4.0 { return; }
+            d.lifted = true;
+        }
+        let (top, bottom) = self.queue_span();
+        if y < top + 16.0 { self.wheel(Region::Side, 0.25); } else if y > bottom - 16.0 { self.wheel(Region::Side, -0.25); }
+        let n = self.queue.len().saturating_sub(self.qi + 1);
+        let Some(card) = self.qdrag.as_ref().map(|d| self.queue_card_y(d)) else { return };
+        let at = self.pos[Region::Side as usize] + self.fx(card + Q_ROW / 2.0 - top);
+        let to = at.div_euclid(self.fx(Q_ROW)).clamp(0, n.saturating_sub(1) as Fx) as u64;
+        if let Some(d) = &mut self.qdrag { d.to = to; }
+    }
+    /// The button went up: a lifted row moves to its new place (what plays next changes with it).
+    pub(crate) fn queue_drop(&mut self) {
+        unsafe { let _ = KillTimer(self.hwnd, Q_HOLD_TIMER); }
+        let Some(d) = self.qdrag.take() else { return };
+        let far = d.from.max(d.to);
+        if !d.lifted || d.to == d.from || d.qi != self.qi || self.qi + 1 + far >= self.queue.len() { return; }
+        let mut v = self.queue_vec(far + 1000);
+        let base = self.qi as usize + 1; // (a shuffled library made a list starts at the playing track)
+        let t = v.remove(base + d.from as usize);
+        v.insert(base + d.to as usize, t);
+        self.queue = Queue::List(v);
+        if self.gen != 0 { self.send_next(); }
     }
 
     unsafe fn toggle(&mut self, x: f32, y: f32, on: bool, id: u8) {
