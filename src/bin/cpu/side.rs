@@ -205,6 +205,24 @@ impl App {
         section(texts, &mut y, "Sharing");
         let hh = label(texts, y, "Show what's playing in Discord", "Covers are found through Apple's iTunes search");
         self.toggle(rx - 34.0, y + hh / 2.0 - 9.0, self.prefs.discord, 3); y += hh;
+        // songs dragged into these apps go as small copies (share.rs)
+        y += 6.0;
+        texts.push(Text { s: w16("Small copies for these apps"), font: F_BODY, r: (lx, y + 2.0, rx, y + 22.0), color: T1, right: false, spacing: false });
+        texts.push(Text { s: w16("Songs dragged into them go as Opus under 10 MB; anywhere else gets the original file"), font: F_SMALL12, r: (lx, y + 21.0, rx, y + 38.0), color: T3, right: false, spacing: false });
+        y += 46.0;
+        let apps = self.prefs.share.clone();
+        let rw = self.text_w(&w16("Remove"), F_SMALL);
+        for (i, a) in apps.iter().enumerate() {
+            texts.push(Text { s: w16(&a.name), font: F_BODY, r: (lx, y, rx - 34.0 - rw - 30.0, y + 32.0), color: if a.on { T1 } else { T2 }, right: false, spacing: false });
+            texts.push(Text { s: w16("Remove"), font: F_SMALL, r: (rx - 34.0 - 18.0 - rw, y, rx - 34.0 - 18.0, y + 32.0), color: T2, right: true, spacing: false });
+            self.hit((rx - 34.0 - 24.0 - rw, y + 4.0, rw + 12.0, 24.0), Click::RemoveShare(i as u8));
+            self.toggle(rx - 34.0, y + 7.0, a.on, 16 + i.min(200) as u8);
+            y += 32.0;
+        }
+        if apps.is_empty() { texts.push(Text { s: w16("No apps: every drag gives the original files."), font: F_BODY, r: (lx, y, rx, y + 32.0), color: T3, right: false, spacing: false }); y += 32.0; }
+        y += 6.0;
+        self.button(texts, lx, y, "Add app…", Some(Click::Pick(3)));
+        y += 40.0;
         y
     }
     /// How far a running scan has come (None: no scan running).
@@ -331,7 +349,14 @@ impl App {
                 let items = std::iter::once("System default".to_string()).chain(devs.iter().map(|d| d.1.clone())).collect();
                 (items, std::iter::once(String::new()).chain(devs.into_iter().map(|d| d.0)).collect(), cur)
             }
-            _ => (BACKGROUNDS.iter().map(|s| s.to_string()).collect(), Vec::new(), self.prefs.bg as usize % 3),
+            2 => (BACKGROUNDS.iter().map(|s| s.to_string()).collect(), Vec::new(), self.prefs.bg as usize % 3),
+            // an app to send small copies to: the ones with a window open now
+            _ => {
+                let have: Vec<String> = self.prefs.share.iter().map(|a| a.exe.clone()).collect();
+                let run = crate::share::running(&have);
+                if run.is_empty() { (vec!["Open the app first, then add it here".to_string()], vec![String::new()], usize::MAX) }
+                else { (run.iter().map(|r| r.1.clone()).collect(), run.into_iter().map(|r| r.0).collect(), usize::MAX) }
+            }
         };
         self.open_drop(Click::Pick(k), items, vals, cur, true);
     }
@@ -349,6 +374,7 @@ impl App {
                 self.prefs.bg = i as u8;
                 if i == 2 && self.prefs.bg_path.is_empty() { return Some(setwin::SetAct::PickPicture); }
             }
+            Click::Pick(3) => { if let Some(exe) = d.vals.get(i).filter(|v| !v.is_empty()) { self.prefs.share.push(crate::share::App { exe: exe.clone(), name: d.items[i].clone(), on: true }); } }
             _ => {}
         }
         if d.settings { self.save_session(); }

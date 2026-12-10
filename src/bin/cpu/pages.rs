@@ -440,9 +440,23 @@ impl App {
         let (ix, iw) = (x0 + PAD, dw - 2.0 * PAD);
         let ar = self.lib.artist(sel);
         let v = self.view(Region::Detail, TOP, bottom);
+        // the text block beside the picture: where it ends (the art quiets down behind it)
+        let pic = HERO_PIC;
+        let tx = ix + pic + 34.0 + if self.artist_style == 1 { 28.0 } else { 0.0 };
+        let tw = (iw - pic - 34.0).min(760.0);
+        let name = w16(&ar.name);
+        let nw = self.text_w(&name, F_HERO).min(tw);
+        let stats: Vec<String> = [format!("{} song{}", thousands(ar.n_tracks), if ar.n_tracks == 1 { "" } else { "s" }), fmt_long(ar.secs as f32), ar.years.clone()]
+            .into_iter().filter(|x| !x.is_empty()).collect();
+        let stats = w16(&stats.join(" · "));
+        let bio = w16(&ar.bio);
+        let text_end = tx + [nw, self.text_w(&stats, F_BODY), if ar.bio.is_empty() { 0.0 } else { self.text_w(&bio, F_BIO).min(tw) }, 220.0].into_iter().fold(0.0, f32::max);
         // header art: built once per scale, wider than the page and the same for every artist; its right end sits at
         // the page's right edge, and only the part in view is copied (rows above the fade are copied whole)
         let hy = v.y(0);
+        let has_bio = !ar.bio.is_empty();
+        let block = 40.0 + 2.0 + 20.0 + if has_bio { 8.0 + 39.0 } else { 0.0 } + 14.0 + 28.0;
+        let by = hy + (HERO_H - block) / 2.0;
         if hy + HERO_H > TOP {
             let bw = (dw * s).round() as u32;
             self.ensure_hero(bw.max((HERO_ART_W * s).round() as u32), (HERO_H * s).round() as u32);
@@ -455,44 +469,45 @@ impl App {
                 let opaque = (h.h as f32 * HERO_FADE) as i32;
                 let dst = std::slice::from_raw_parts_mut(self.canvas.bits, (cw_ * ch_ * 4) as usize);
                 let src = h.img.data();
+                // the art dimmed behind the text (a share of 256 per column), back to full strength past it
+                let scrim: Vec<u32> = {
+                    let (lo, ramp) = (0.5, 200.0);
+                    let (e, n) = ((text_end - x0) * s, ((text_end - x0 + ramp) * s).ceil() as usize);
+                    (0..n.min(bw as usize)).map(|c| { let t = ((c as f32 - e) / (ramp * s)).clamp(0.0, 1.0); ((lo + (1.0 - lo) * t * t * (3.0 - 2.0 * t)) * 256.0) as u32 }).collect()
+                };
                 for row in by.max(r0).max(0)..(by + h.h as i32).min(r1).min(ch_) {
                     let sy = row - by;
                     let si = ((sy * h.w as i32 + off) * 4) as usize;
                     let di = ((row * cw_ + bx) * 4) as usize;
                     let (sr, dr) = (&src[si..si + bw as usize * 4], &mut dst[di..di + bw as usize * 4]);
-                    if sy < opaque { dr.copy_from_slice(sr); continue; }
-                    for (d, s_) in dr.chunks_exact_mut(4).zip(sr.chunks_exact(4)) {
+                    if sy < opaque {
+                        dr.copy_from_slice(sr);
+                        for (d, &f) in dr.chunks_exact_mut(4).zip(&scrim) { for k in 0..3 { d[k] = ((d[k] as u32 * f) >> 8) as u8; } }
+                        continue;
+                    }
+                    for (c, (d, s_)) in dr.chunks_exact_mut(4).zip(sr.chunks_exact(4)).enumerate() {
+                        let f = scrim.get(c).copied().unwrap_or(256);
                         let ia = 255 - s_[3] as u32;
-                        for k in 0..3 { d[k] = (s_[k] as u32 + (d[k] as u32 * ia + 127) / 255).min(255) as u8; }
+                        for k in 0..3 { d[k] = ((s_[k] as u32 * f >> 8) + (d[k] as u32 * ia + 127) / 255).min(255) as u8; }
                     }
                 }
             }
         }
-        let avg = self.hero.as_ref().map(|h| h.avg).unwrap_or(PAGE);
         // picture (round when it's a real photo of the artist, else their biggest album's cover)
-        let (pic, py) = (HERO_PIC, hy + HERO_PIC_Y);
+        let py = hy + HERO_PIC_Y;
         if py >= TOP - pic {
             self.artist_under(ix + pic / 2.0, py + pic / 2.0, pic / 2.0, true);
             self.artist_avatar(sel, ar.pic, ix, py, pic, 1.0);
             self.artist_over(&ar, ix + pic / 2.0, py + pic / 2.0, pic / 2.0, true, true);
         }
         // the name large, the stats, two lines of bio, then Play all and Shuffle: one block beside the picture
-        let tx = ix + pic + 34.0 + if self.artist_style == 1 { 28.0 } else { 0.0 };
-        let tw = (iw - pic - 34.0).min(760.0);
-        let name = w16(&ar.name);
-        let nw = self.text_w(&name, F_HERO).min(tw);
-        let has_bio = !ar.bio.is_empty();
-        let block = 40.0 + 2.0 + 20.0 + if has_bio { 8.0 + 39.0 } else { 0.0 } + 14.0 + 28.0;
-        let by = hy + (HERO_H - block) / 2.0;
         if v.inside(by, by + 40.0) { texts.push(Text { s: name, font: F_HERO, r: (tx - 1.0, by, tx + nw + 2.0, by + 40.0), color: T1, right: false, spacing: false }); }
         // what the grid below doesn't already say: how many songs, how long, which years
-        let stats: Vec<String> = [format!("{} song{}", thousands(ar.n_tracks), if ar.n_tracks == 1 { "" } else { "s" }), fmt_long(ar.secs as f32), ar.years.clone()]
-            .into_iter().filter(|x| !x.is_empty()).collect();
         let sy = by + 42.0;
-        if v.inside(sy, sy + 20.0) { texts.push(Text { s: w16(&stats.join(" · ")), font: F_BODY, r: (tx, sy, tx + tw, sy + 20.0), color: tint(avg, 0.66), right: false, spacing: false }); }
+        if v.inside(sy, sy + 20.0) { texts.push(Text { s: stats, font: F_BODY, r: (tx, sy, tx + tw, sy + 20.0), color: 0xb8b8b8, right: false, spacing: false }); }
         let mut ny = sy + 20.0;
         if has_bio {
-            if v.inside(ny + 8.0, ny + 47.0) { texts.push(Text { s: w16(&ar.bio), font: F_BIO, r: (tx, ny + 8.0, tx + tw, ny + 47.0), color: tint(avg, 0.62), right: false, spacing: false }); }
+            if v.inside(ny + 8.0, ny + 47.0) { texts.push(Text { s: bio, font: F_BIO, r: (tx, ny + 8.0, tx + tw, ny + 47.0), color: 0xcccccc, right: false, spacing: false }); }
             ny += 47.0;
         }
         let bt = ny + 14.0;
@@ -625,8 +640,7 @@ impl App {
             let lut: [u8; 256] = std::array::from_fn(|v| (v as f32 * m).round() as u8);
             for ch in row.iter_mut() { *ch = lut[*ch as usize]; }
         }
-        let avg = PAGE;
-        self.hero = Some(Hero { w, h, img, avg, style: self.artist_style });
+        self.hero = Some(Hero { w, h, img, style: self.artist_style });
     }
 }
 

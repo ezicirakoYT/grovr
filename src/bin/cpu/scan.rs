@@ -26,7 +26,7 @@ use crate::library::{norm, norm_v1};
 pub const WM_SCAN: u32 = 0x8000 + 8;
 /// The library format this scanner writes. Raise it when a scan would now read files differently (a new format, a
 /// fix that makes unreadable files play): a library written by an older scanner is rescanned once at launch.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 // (plus every format Grovr's own decoders in dec/ play)
 const AUDIO: [&str; 16] = ["flac", "mp3", "m4a", "m4b", "mp4", "aac", "wav", "dsf", "ogg", "oga", "mp2", "mp1", "mpa", "mka", "webm", "mkv"];
 
@@ -699,7 +699,7 @@ fn ranks(n: usize, key: impl Fn(usize) -> (String, String)) -> Vec<u64> {
 
 fn split_artists(n: &str) -> Vec<String> {
     if n == "MYTH & ROID" { return vec![n.to_string()]; }
-    n.split([',', '&', '/']).map(|p| { let p = p.trim(); p.strip_prefix("Chorus:").or_else(|| p.strip_prefix("chorus:")).unwrap_or(p).trim().to_string() }).filter(|p| !p.is_empty()).collect()
+    n.split([',', '&', '/', ';', '；']).map(|p| { let p = p.trim(); p.strip_prefix("Chorus:").or_else(|| p.strip_prefix("chorus:")).unwrap_or(p).trim().to_string() }).filter(|p| !p.is_empty()).collect()
 }
 fn no_parens(n: &str) -> String {
     let mut out = String::new();
@@ -967,6 +967,14 @@ fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Alb
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shared credits split on ';' too (how many taggers write several artists); one name stays whole.
+    #[test]
+    fn shared_credits() {
+        assert_eq!(split_artists("boy pablo; Cuco"), ["boy pablo", "Cuco"]);
+        assert_eq!(split_artists("¥$; Kanye West; Ty Dolla $ign"), ["¥$", "Kanye West", "Ty Dolla $ign"]);
+        assert_eq!(split_artists("TV Girl"), ["TV Girl"]);
+    }
 
     #[test]
     fn mpeg_headers() {

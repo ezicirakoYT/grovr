@@ -102,6 +102,7 @@ impl App {
                 Click::AddFolder => Some(SetAct::PickFolder),
                 Click::ChooseBg => Some(SetAct::PickPicture),
                 Click::RemoveFolder(i) => { if (i as usize) < self.prefs.folders.len() && self.prefs.folders.len() > 1 { self.prefs.folders.remove(i as usize); self.start_scan(); self.watch_folders(); } Some(SetAct::Redraw) }
+                Click::RemoveShare(i) => { if (i as usize) < self.prefs.share.len() { self.prefs.share.remove(i as usize); } Some(SetAct::Redraw) }
                 Click::Rescan => { self.start_scan(); Some(SetAct::Redraw) }
                 Click::Block => None,
                 c => { self.click(c); Some(SetAct::Redraw) }

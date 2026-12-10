@@ -35,6 +35,7 @@ mod watch;
 mod tagw;
 mod tagedit;
 mod discord;
+mod share;
 mod tip;
 use library::Library;
 use windows::core::*;
@@ -676,7 +677,7 @@ enum Click {
     TagField(u8), TagCover(u8), TagSave, TagCancel, // the tag editor's field, cover buttons (0 change, 1 remove), Save, Cancel // the search box's ×, a suggestion, a recent search's ×, the suggestions' surface
     // Tile: an album and its rank in the grid's list
     Tile(u64, u64), PanelClose, PanelPlay(u64), Track(u64, u64, u8), ArtistRow(u64), ArtistPlay(u64), ArtistShuffle(u64),
-    SideClose, Toggle(u8), Pick(u8), DropItem(u8), EqOn, CtxItem(usize), AddFolder, RemoveFolder(u8), Rescan, ChooseBg, EqReset, EqBand(u8), QueueRow(u64), Goto, Folder(u64), Lyric(u32),
+    SideClose, Toggle(u8), Pick(u8), DropItem(u8), EqOn, CtxItem(usize), AddFolder, RemoveFolder(u8), RemoveShare(u8), Rescan, ChooseBg, EqReset, EqBand(u8), QueueRow(u64), Goto, Folder(u64), Lyric(u32),
     Prev, PlayPause, Next, Heart, Star(u8), Seek, Vol, Mute, Shuffle, Repeat, Lyrics, Queue, EqPane,
     Thumb(Region),
     Pl(playlists::PlClick), // the Playlists tab's list and header
@@ -696,7 +697,7 @@ enum Act { Play, PlayNext, Queue, Album, Artist, Folder, AddTo, Unlist, Rename, 
 enum Dj { Similar, Library, Genre(String), Search(String) }
 
 /// bg: 0 the faceted texture, 1 plain, 2 a picture (bg_path); folders: the music folders the library is scanned from
-struct Prefs { gapless: bool, replay: usize, device: Option<String>, exclusive: bool, bg: u8, bg_path: String, folders: Vec<String>, discord: bool }
+struct Prefs { gapless: bool, replay: usize, device: Option<String>, exclusive: bool, bg: u8, bg_path: String, folders: Vec<String>, discord: bool, share: Vec<share::App> }
 
 /// What's playing next. A list (an album, an artist), or the whole library shuffled — that one is a seeded
 /// permutation computed on demand, so shuffling 10M tracks costs no memory.
@@ -727,7 +728,7 @@ fn permute(i: u64, n: u64, seed: u64) -> u64 {
 
 struct PanelBg { album: u64, w: u32, h: u32, img: ts::Pixmap, avg: u32 }
 /// The artist page's header band: backdrop (or the artist's colour) fading into the page.
-struct Hero { w: u32, h: u32, img: ts::Pixmap, avg: u32, style: u8 }
+struct Hero { w: u32, h: u32, img: ts::Pixmap, style: u8 }
 /// The lyrics pane's motion: every line's top and height (laid out once per track and width), the scroll it glides
 /// with, and the change of current line it fades through.
 struct LyrAnim { track: u64, width: i32, tops: Vec<f32>, hs: Vec<f32>, off: f32, cur: Option<usize>, prev: Option<usize>, t: Instant, last: Instant }
@@ -917,7 +918,7 @@ impl App {
             queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, pending_open: Vec::new(), scan_again: false, out_drag: None, card_art: None, win_title: u64::MAX,
             tick_ms: 250, lyr: LyrAnim::default(), artist_style: match env("RT_ARTIST").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, top_style: match env("RT_TOPBAR").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, tab_style: match env("RT_TABS").as_deref() { Some("b") => 1, Some("c") => 2, Some("d") => 3, _ => 0 }, bar_style: match env("RT_PLAYBAR").as_deref() { Some("a") => 0, Some("c") => 2, _ => 1 }, wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
             au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
-            eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false },
+            eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false, share: share::default_apps() },
             rng: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)) | 1,
             lyrics: None, lyric_line: None,
             hits: Vec::new(), page_hits: Vec::new(), paging: false, full_gen: 0, scroll_ms: 0.0, tab_x: Vec::new(), head_w: (0.0, 0.0, 0.0, 0.0), hot: Hot::None, tracking: false, live: false, drag: None,
@@ -959,6 +960,7 @@ impl App {
         // libraries scanned before the current rules (album art, _Unsorted, playlists, the new formats; 9: the search's
         // folded accents, search text and lyrics index) rescan once, on their own
         if !bench && app.lib.version() < scan::VERSION && !app.prefs.folders.is_empty() { app.start_scan(); }
+        if !bench { share::tidy(); } // old small copies (songs shared into chats) go
         // files or folders Grovr was opened with (Explorer's "Open with", a double-click on a song)
         if !bench { let args = launch_paths(); if !args.is_empty() { app.open_paths(args); } }
         if env("RT_EXCLUSIVE").is_some() { app.prefs.exclusive = true; app.sync_audio(); }
@@ -1989,7 +1991,7 @@ impl App {
         self.lib.save_state(&[
             ("vol", self.vol.to_string()), ("muted", (self.muted as u8).to_string()), ("eq", eq), ("eq_on", (self.eq_on as u8).to_string()),
             ("gapless", (p.gapless as u8).to_string()), ("replay", p.replay.to_string()), ("device", p.device.clone().unwrap_or_default()),
-            ("exclusive", (p.exclusive as u8).to_string()), ("bg", p.bg.to_string()), ("bg_path", p.bg_path.clone()), ("folders", p.folders.join("\n")), ("discord", (p.discord as u8).to_string()),
+            ("exclusive", (p.exclusive as u8).to_string()), ("bg", p.bg.to_string()), ("bg_path", p.bg_path.clone()), ("folders", p.folders.join("\n")), ("discord", (p.discord as u8).to_string()), ("share_apps", share::save_apps(&p.share)),
             ("repeat", self.repeat.to_string()), ("shuffle", (self.shuffle as u8).to_string()), ("tab", self.tab.to_string()),
             ("autodj", (self.autodj as u8).to_string()), ("dj", match &self.dj { Dj::Similar => "similar".to_string(), Dj::Library => "library".into(), Dj::Genre(g) => format!("genre:{g}"), Dj::Search(q) => format!("search:{q}") }),
             ("queue", q), ("qi", self.qi.to_string()), ("pos", self.pos_s.to_string()),
@@ -2010,6 +2012,7 @@ impl App {
         self.prefs.device = get("device").filter(|d| !d.is_empty());
         self.prefs.exclusive = flag("exclusive", false);
         self.prefs.discord = flag("discord", false);
+        self.prefs.share = get("share_apps").map(|v| share::load_apps(&v)).unwrap_or_else(share::default_apps);
         self.prefs.bg = num("bg").map_or(if flag("texture", true) { 0 } else { 1 }, |v| (v as u8).min(2));
         self.prefs.bg_path = get("bg_path").unwrap_or_default();
         self.prefs.folders = get("folders").map(|v| v.split('\n').filter(|x| !x.is_empty()).map(String::from).collect()).unwrap_or_default();
@@ -2096,7 +2099,7 @@ impl App {
             Click::SearchClear => { self.q_clear(); self.focus = true; self.sug_refresh(); }
             Click::Sug(i) => { self.sug_go(i as usize); }
             Click::RecentDel(i) => { self.recent_del(i as usize); }
-            Click::RemoveFolder(_) | Click::Rescan | Click::ChooseBg => {}
+            Click::RemoveFolder(_) | Click::RemoveShare(_) | Click::Rescan | Click::ChooseBg => {}
             Click::Lyrics => self.toggle_pane(Pane::Lyrics),
             Click::Queue => self.toggle_pane(Pane::Queue),
             Click::EqPane => self.toggle_pane(Pane::Eq),
@@ -2134,7 +2137,11 @@ impl App {
                 self.play_list(ids, at);
             }
             Click::SideClose => self.pane = None,
-            Click::Toggle(k) => { let p = &mut self.prefs; match k { 0 => p.gapless ^= true, 2 => p.exclusive ^= true, 3 => p.discord ^= true, _ => {} } self.presence_sync(); }
+            Click::Toggle(k) => {
+                let p = &mut self.prefs;
+                match k { 0 => p.gapless ^= true, 2 => p.exclusive ^= true, 3 => p.discord ^= true, k if k >= 16 => { if let Some(a) = p.share.get_mut(k as usize - 16) { a.on ^= true; } } _ => {} }
+                self.presence_sync();
+            }
             Click::Pick(k) => self.open_pick(k),
             Click::EqOn => self.eq_on ^= true,
             Click::EqReset => self.eq = [0; 10],
@@ -2577,9 +2584,9 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let (x, y) = xy(lp);
                 // far enough with the button held on a row or a cover: the files go out as a system drag (its own
                 // loop, run outside the app)
-                if let Some(Some((paths, img))) = with_app(|a| a.drag_out(x as f32 / a.s, y as f32 / a.s)) {
+                if let Some(Some((paths, img, share))) = with_app(|a| a.drag_out(x as f32 / a.s, y as f32 / a.s)) {
                     let _ = ReleaseCapture();
-                    drag::files(hwnd, &paths, img);
+                    drag::files(hwnd, &paths, img, share);
                     with_app(|a| { a.drag = None; let _ = a.render(); });
                     repaint(hwnd);
                     return LRESULT(0);
@@ -2926,6 +2933,15 @@ fn main() -> Result<()> {
             let (src, out) = v.rsplit_once('=').unwrap_or((&v, "decode.f32"));
             let (file, at) = match src.rsplit_once('@') { Some((f, t)) if t.parse::<f64>().is_ok() => (f, t.parse().unwrap()), _ => (src, 0.0) };
             match audio::dump(std::path::Path::new(file), at, std::path::Path::new(out)) { Ok(f) => println!("{} Hz {} ch {} bit", f.rate, f.ch, f.bits), Err(e) => println!("error: {e}") }
+            return Ok(());
+        }
+        // RT_SHARE=<file>|<secs>[|<cover>]: convert it the way a drag into a chat does; print where, how big, how long
+        if let Ok(v) = std::env::var("RT_SHARE") {
+            let p: Vec<&str> = v.split('|').collect();
+            let file = std::path::PathBuf::from(p[0]);
+            let it = share::Item { src: file.clone(), file, title: "Test title".into(), artist: "Test artist".into(), album: "Test album".into(), cover: p.get(2).map(std::path::PathBuf::from), secs: p.get(1).and_then(|s| s.parse().ok()).unwrap_or(0.0) };
+            let t = Instant::now();
+            match share::convert(&it) { Ok(o) => println!("{} | {} bytes | {:.2} s", o.display(), std::fs::metadata(&o).map_or(0, |m| m.len()), t.elapsed().as_secs_f32()), Err(e) => println!("error: {e}") }
             return Ok(());
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

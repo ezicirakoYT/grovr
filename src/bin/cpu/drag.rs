@@ -57,8 +57,10 @@ pub(crate) struct Image { pub bmp: HBITMAP, pub w: i32, pub h: i32, pub x: i32, 
 
 /// Drags the files until they're dropped (or the drag is called off); runs the system's drag loop, so outside
 /// with_app. With a picture, the shell shows it instead of the files' icons.
-pub unsafe fn files(hwnd: HWND, paths: &[PathBuf], img: Option<Image>) {
-    let Some(d) = data(paths) else { return };
+pub unsafe fn files(hwnd: HWND, paths: &[PathBuf], img: Option<Image>, share: Option<(Vec<crate::share::Item>, Vec<String>)>) {
+    let Some(mut d) = data(paths) else { return };
+    // apps on the sharing list get small copies (converting from now on); everywhere else the originals
+    if let Some((items, apps)) = share { d = crate::share::Data::new(d, crate::share::Job::start(items), apps, |p| unsafe { data(p) }); }
     if let Some(im) = img {
         let set = CoCreateInstance::<_, IDragSourceHelper2>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).and_then(|h| {
             let _ = h.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32); // "Copy to Desktop" under it, where the target says so
@@ -88,9 +90,14 @@ unsafe fn dropped_files(d: &IDataObject) -> Option<Vec<PathBuf>> {
     Some(v)
 }
 
-/// Testing (RT_DRAGTEST=<file>;<file>..): the file list the drag data carries, as a drop target would read it.
+/// Testing (RT_DRAGTEST=<file>;<file>..): the file list the drag data carries, as a drop target would read it. With
+/// RT_SHAREAPP=<program>, as that program reads it when it's on the sharing list (discord.exe is).
 pub unsafe fn test(paths: &[PathBuf]) -> Vec<String> {
-    let Some(d) = data(paths) else { return Vec::new() };
+    let Some(mut d) = data(paths) else { return Vec::new() };
+    if std::env::var("RT_SHAREAPP").is_ok() {
+        let items = paths.iter().map(|p| crate::share::Item { src: p.clone(), file: p.clone(), title: p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), artist: "Test".into(), album: String::new(), cover: None, secs: 0.0 }).collect();
+        d = crate::share::Data::new(d, crate::share::Job::start(items), vec!["discord.exe".into()], |p| unsafe { data(p) });
+    }
     match dropped_files(&d) { Some(v) => v.iter().map(|p| p.to_string_lossy().into_owned()).collect(), None => vec!["(no CF_HDROP)".into()] }
 }
 
@@ -176,7 +183,7 @@ impl App {
     /// The pointer moved: the files to drag when a drag out should start now. Inside the window it starts once the
     /// pointer has moved the system's drag distance; a playlist row drag (reordering) turns into one only when the
     /// pointer leaves the window.
-    pub(crate) fn drag_out(&mut self, x: f32, y: f32) -> Option<(Vec<PathBuf>, Option<Image>)> {
+    pub(crate) fn drag_out(&mut self, x: f32, y: f32) -> Option<(Vec<PathBuf>, Option<Image>, Option<(Vec<crate::share::Item>, Vec<String>)>)> {
         let p = self.out_drag?;
         // only while the real button is held (a posted mouse message never starts a system drag)
         if unsafe { GetKeyState(VK_LBUTTON.0 as i32) } >= 0 { self.out_drag = None; return None; }
@@ -202,7 +209,20 @@ impl App {
         paths.dedup();
         if paths.is_empty() { return None; }
         let img = unsafe { self.drag_image(&tracks) };
-        Some((paths, img))
+        // for the apps songs go to as small copies: each song with its tags and cover
+        let apps: Vec<String> = self.prefs.share.iter().filter(|a| a.on).map(|a| a.exe.clone()).collect();
+        let share = (!apps.is_empty()).then(|| {
+            let items = tracks.iter().filter_map(|&t| {
+                let src = self.lib.path(t);
+                let file = crate::dec::split_sub(&src).0;
+                if !file.exists() { return None; }
+                let tr = self.lib.track(t);
+                let al = self.lib.album(tr.album);
+                Some(crate::share::Item { src, file, title: tr.title.clone(), artist: tr.artist.clone(), album: al.title.clone(), cover: al.cover.map(|c| self.lib.cover_path(c)), secs: tr.secs })
+            }).collect();
+            (items, apps)
+        });
+        Some((paths, img, share))
     }
 
     /// The drag's picture for these tracks: the covers fanned as a stack with a count (the user's pick; RT_DRAGSTYLE=a

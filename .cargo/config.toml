@@ -2,3 +2,10 @@
 # shared on its own.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# libopus 1.3 (audiopus_sys) declares an old CMake minimum that CMake 4 refuses without this
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"
+# the cmake crate drops optimization from the flags it gives CMake (libopus ran several times slower); the compiler
+# also takes options from CL, which it doesn't filter
+CL = "/O2"

@@ -2,6 +2,15 @@
 
 Grovr's decoders are its own code, except for the parts listed here.
 
+## libopus (Opus encoder)
+
+Copyright 2001-2011 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell,
+Mark Borgerding, Erik de Castro Lopo. Licensed under the BSD 3-clause licence: see
+[LICENSES/libopus-BSD.txt](LICENSES/libopus-BSD.txt).
+
+Grovr links libopus (built from source by the `audiopus_sys` crate, ISC licence) to convert songs dragged into chat
+apps to small Ogg Opus files (`src/bin/cpu/share.rs`). Grovr's Ogg writer and resampler are its own code.
+
 ## libxaac (xHE-AAC / USAC linear-prediction decoder)
 
 Copyright (C) 2018 The Android Open Source Project.

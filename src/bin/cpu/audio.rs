@@ -808,6 +808,15 @@ unsafe fn write(o: &mut Out, pend: &mut Vec<f32>) -> Result<bool, ()> {
     Ok(true)
 }
 
+/// A track decoded from its start the way playback does (ReplayGain off), for converting it (share.rs).
+pub struct Reader(Opened);
+impl Reader {
+    pub fn open(path: &Path) -> Result<Reader, String> { open(path, 0.0, 0).map(Reader) }
+    pub fn fmt(&self) -> Fmt { self.0.src.fmt() }
+    /// Appends the next block of interleaved frames; false at the end.
+    pub fn read(&mut self, out: &mut Vec<f32>) -> bool { self.0.src.read(out) }
+}
+
 /// Testing: decode a file from `at` seconds the way playback does (ReplayGain off) and write raw f32 frames.
 pub fn dump(path: &Path, at: f64, out: &Path) -> Result<Fmt, String> {
     let mut o = open(path, at, 0)?;
