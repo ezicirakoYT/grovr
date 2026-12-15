@@ -37,14 +37,6 @@ pub(crate) struct SearchState {
     rows: Vec<(f32, f32, usize)>, panel: Option<(f32, f32, f32, f32)>,
     /// What the suggestions were made for (so "no results" isn't shown before the search ran).
     made_for: Option<Vec<u16>>,
-    /// The look: 0 grouped, 1 compact, 2 top result (RT_SUGGEST=a|b|c while choosing).
-    pub style: u8,
-}
-
-impl SearchState {
-    pub fn new() -> SearchState {
-        SearchState { style: match std::env::var("RT_SUGGEST").as_deref() { Ok("b") => 1, Ok("c") => 2, _ => 0 }, ..Default::default() }
-    }
 }
 
 pub(crate) unsafe fn clip_get() -> Option<Vec<u16>> {
@@ -487,7 +479,6 @@ impl App {
         self.sb.panel = None;
         if !self.sug_visible() { return; }
         let (sl, sr, _) = self.search_box();
-        let style = self.sb.style;
         let w = (sr - sl).max(420.0).min(self.w - 24.0);
         let (x0, x1) = (sr - w, sr);
         let y0 = TY + 13.0;
@@ -495,10 +486,9 @@ impl App {
         let empty_q = self.query.is_empty();
         let marks = self.sq.marks();
         // the lines, laid out first: (height, kind) — kind: Some(item) a choosable line, None a heading or a note
-        enum Line { Head(&'static str), Item(usize, f32), Top(usize), Note(String, String), Hint }
+        enum Line { Head(&'static str), Item(usize, f32), Note(String, String), Hint }
         let mut lines: Vec<Line> = Vec::new();
         let items = self.sb.items.clone();
-        let row_h = if style == 1 { 38.0 } else { 48.0 };
         if empty_q {
             if !items.is_empty() { lines.push(Line::Head("Recent searches")); }
             for (i, _) in items.iter().enumerate() { lines.push(Line::Item(i, 34.0)); }
@@ -509,14 +499,13 @@ impl App {
         } else {
             let mut kind = "";
             for (i, it) in items.iter().enumerate() {
-                if style == 2 && i == 0 && *it != Sug::All { lines.push(Line::Head("Top result")); lines.push(Line::Top(i)); continue; }
                 let k = match it { Sug::Artist(_) => "Artists", Sug::Album(_) => "Albums", Sug::Track(_) => "Songs", Sug::Lyric(..) => "In lyrics", _ => "" };
-                if style != 1 && !k.is_empty() && k != kind { lines.push(Line::Head(k)); }
+                if !k.is_empty() && k != kind { lines.push(Line::Head(k)); }
                 kind = k;
-                lines.push(Line::Item(i, if matches!(it, Sug::All | Sug::Save) { 38.0 } else { row_h }));
+                lines.push(Line::Item(i, if matches!(it, Sug::All | Sug::Save) { 38.0 } else { 48.0 }));
             }
         }
-        let lh = |l: &Line| match l { Line::Head(_) => 28.0, Line::Item(_, h) => *h, Line::Top(_) => 92.0, Line::Note(..) => 64.0, Line::Hint => 40.0 };
+        let lh = |l: &Line| match l { Line::Head(_) => 28.0, Line::Item(_, h) => *h, Line::Note(..) => 64.0, Line::Hint => 40.0 };
         let mut total = 8.0;
         let mut shown = 0;
         for l in &lines { if y0 + total + lh(l) + 8.0 > maxb { break; } total += lh(l); shown += 1; }
@@ -533,11 +522,10 @@ impl App {
         self.sb.panel = Some((x0, y0 - 6.0, x1, y1));
         self.hit((x0, y0 - 6.0, x1 - x0, y1 - y0 + 6.0), Click::SugPanel);
         // what the lines show, decoded together
-        let px = (if style == 1 { 26.0 } else { 34.0 } * self.s).round() as u32;
-        let tpx = (64.0 * self.s).round() as u32;
+        let px = (34.0 * self.s).round() as u32;
         let mut keys: Vec<(u64, u32)> = Vec::new();
         for l in lines.iter().take(shown) {
-            let (i, p) = match l { Line::Item(i, _) => (*i, px), Line::Top(i) => (*i, tpx), _ => continue };
+            let (i, p) = match l { Line::Item(i, _) => (*i, px), _ => continue };
             match &items[i] {
                 Sug::Album(a) => keys.push((*a, p)),
                 Sug::Track(t) | Sug::Lyric(t, _) => keys.push((self.lib.track(*t).album, p)),
@@ -563,14 +551,13 @@ impl App {
                     texts.push(Text { s: w16(a), font: F_BODY, r: (lx + 8.0, y + 10.0, rx - 8.0, y + 32.0), color: T1, right: false, spacing: false });
                     texts.push(Text { s: w16(b), font: F_SMALL, r: (lx + 8.0, y + 32.0, rx - 8.0, y + 52.0), color: T3, right: false, spacing: false });
                 }
-                Line::Top(i) | Line::Item(i, _) => {
+                Line::Item(i, _) => {
                     let i = *i;
-                    let top = matches!(l, Line::Top(_));
                     let on = self.sb.pick == Some(i) || self.hot == Hot::Sug(i);
                     if on { self.rrect(lx, y + 1.0, rx, y + h - 1.0, 6.0, 0x2e2e2e, 255); }
                     self.sb.rows.push((y, y + h, i));
                     self.hit((lx, y, rx - lx, h), Click::Sug(i as u8));
-                    let art = if top { 64.0 } else if style == 1 { 26.0 } else { 34.0 };
+                    let art = 34.0;
                     let ax = lx + 8.0;
                     let ay = y + (h - art) / 2.0;
                     let tx = ax + art + 12.0;
@@ -620,27 +607,15 @@ impl App {
                             (format!("\u{201c}{}\u{201d}", line.trim()), format!("{} \u{00b7} {}", tr.title, tr.artist), String::new())
                         }
                     };
-                    let kind = match &items[i] { Sug::Artist(_) => "Artist", Sug::Album(_) => "Album", Sug::Track(_) => "Song", Sug::Lyric(..) => "Lyrics", _ => "" };
-                    let rw = if !right.is_empty() { self.text_w(&w16(&right), F_SMALL) + 8.0 } else if style == 1 { self.text_w(&w16(kind), F_SMALL12) + 8.0 } else { 0.0 };
+                    let rw = if right.is_empty() { 0.0 } else { self.text_w(&w16(&right), F_SMALL) + 8.0 };
                     let tr_ = rx - 10.0 - rw;
-                    let (tf, tf_h) = if top { (F_PANEL_TITLE, 26.0) } else { (F_BODY, 20.0) };
-                    if style == 1 && !top {
-                        // compact: the name, then what it is, on one line
-                        let tw = self.text_w(&w16(&title), F_BODY).min(tr_ - tx);
-                        let r = (tx, y, tx + tw + 2.0, y + h);
-                        self.marks_in(&w16(&title), F_BODY, r, &marks, None);
-                        texts.push(Text { s: w16(&title), font: F_BODY, r, color: T1, right: false, spacing: false });
-                        let sub2 = sub.split(" \u{00b7} ").skip(1).collect::<Vec<_>>().join(" \u{00b7} ");
-                        if tx + tw + 12.0 < tr_ { texts.push(Text { s: w16(&sub2), font: F_SMALL, r: (tx + tw + 10.0, y, tr_, y + h), color: T3, right: false, spacing: false }); }
-                        if right.is_empty() { texts.push(Text { s: w16(kind), font: F_SMALL12, r: (rx - 10.0 - rw, y, rx - 10.0, y + h), color: T3, right: true, spacing: false }); }
-                    } else {
-                        let mid = y + h / 2.0;
-                        let r = (tx, mid - tf_h + 2.0, tr_, mid + 1.0);
-                        self.marks_in(&w16(&title), tf, r, &marks, None);
-                        texts.push(Text { s: w16(&title), font: tf, r, color: T1, right: false, spacing: false });
-                        let sub = if top { sub } else { sub.split(" \u{00b7} ").skip(if matches!(items[i], Sug::Lyric(..)) { 0 } else { 1 }).collect::<Vec<_>>().join(" \u{00b7} ") };
-                        texts.push(Text { s: w16(&sub), font: F_SMALL, r: (tx, mid + 1.0, tr_, mid + 19.0), color: T3, right: false, spacing: false });
-                    }
+                    // the name, and under it what it is (the kind is said by the group's heading)
+                    let mid = y + h / 2.0;
+                    let r = (tx, mid - 18.0, tr_, mid + 1.0);
+                    self.marks_in(&w16(&title), F_BODY, r, &marks, None);
+                    texts.push(Text { s: w16(&title), font: F_BODY, r, color: T1, right: false, spacing: false });
+                    let sub = sub.split(" \u{00b7} ").skip(if matches!(items[i], Sug::Lyric(..)) { 0 } else { 1 }).collect::<Vec<_>>().join(" \u{00b7} ");
+                    texts.push(Text { s: w16(&sub), font: F_SMALL, r: (tx, mid + 1.0, tr_, mid + 19.0), color: T3, right: false, spacing: false });
                     if !right.is_empty() { texts.push(Text { s: w16(&right), font: F_SMALL, r: (rx - 10.0 - rw, y, rx - 10.0, y + h), color: T3, right: true, spacing: false }); }
                 }
             }

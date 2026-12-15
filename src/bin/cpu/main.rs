@@ -728,7 +728,7 @@ fn permute(i: u64, n: u64, seed: u64) -> u64 {
 
 struct PanelBg { album: u64, w: u32, h: u32, img: ts::Pixmap, avg: u32 }
 /// The artist page's header band: backdrop (or the artist's colour) fading into the page.
-struct Hero { w: u32, h: u32, img: ts::Pixmap, style: u8 }
+struct Hero { w: u32, h: u32, img: ts::Pixmap }
 /// The lyrics pane's motion: every line's top and height (laid out once per track and width), the scroll it glides
 /// with, and the change of current line it fades through.
 struct LyrAnim { track: u64, width: i32, tops: Vec<f32>, hs: Vec<f32>, off: f32, cur: Option<usize>, prev: Option<usize>, t: Instant, last: Instant }
@@ -814,11 +814,6 @@ struct App {
     /// index handed over as the next track; failures in a row (to stop when nothing opens); what the engine was last told
     tick_ms: u32,
     lyr: LyrAnim, // the lyrics pane's glide and fade
-    artist_style: u8, // the artist page's look: 0 groove halo, 1 vinyl, 2 arc meter
-    tab_style: u8, // the tabs' look (bars.rs tab_label)
-    top_style: u8, // the top bar's left end: 0 the bare mark, 1 mark + "Grovr", 2 the mark in a dark rail
-    brand_w: f32,  // the width of "Grovr" (style 1)
-    bar_style: u8, // the play bar's layout: 0 centred, 1 MusicBee, 2 seek along the top edge
     wheel_dirty: Option<Region>,
     /// The drag in progress, for player.log: (moves, frames, slowest frame ms, when it began)
     drag_log: (u32, u32, f32, Option<Instant>), // the wheel moved this area but the burst isn't over: not drawn yet
@@ -908,15 +903,15 @@ impl App {
         let bench = std::env::var("RT_BENCH").is_ok(); // the bench draws the mockup's state: playing, 0:45 in
         let env = |k: &str| std::env::var(k).ok();
         let mut app = App {
-            ic: icons::icons(), hwnd, s, w: pw as f32 / s, h: ph as f32 / s, dw, wic, canvas, scratch, sprites: HashMap::new(), sprite_gen: 0, gamma, fonts, facets: Vec::new(), facets_w: 0.0, icon: Vec::new(), brand_w: 0.0,
+            ic: icons::icons(), hwnd, s, w: pw as f32 / s, h: ph as f32 / s, dw, wic, canvas, scratch, sprites: HashMap::new(), sprite_gen: 0, gamma, fonts, facets: Vec::new(), facets_w: 0.0, icon: Vec::new(),
             lib, tiles: HashMap::new(), thumbs: HashMap::new(), frame: 0, prefetch: Vec::new(), prefetch_px: 0, playing_px: None, art_job: Default::default(), art_req: (u64::MAX, 0), panel_bg: None, hero: None, bg_grey: None, strip: None, warm: None, text_pool: None, widths: RefCell::default(), caps: RefCell::default(), pool: None, small: HashMap::new(), icon_sprites: RefCell::default(), shape_sprites: RefCell::default(), strip_pad: 0, text_clip: None, text_clip_x: None, marquee: (u64::MAX, Instant::now()), under: Vec::new(), drawn: None,
             tab: env("RT_TAB").and_then(|v| v.parse().ok()).unwrap_or(0), sort: 0, open: env("RT_OPEN").and_then(|v| v.parse().ok()).or(if bench { Some(alb) } else { None }), reveal: true, show_panel: false, tile_hold: None,
             art_sel: env("RT_ARTSEL").and_then(|v| v.parse().ok()), gen_sel: env("RT_GENRE").and_then(|v| v.parse().ok()), art_alb: env("RT_ARTALB").and_then(|v| v.parse().ok()), folder: env("RT_FOLDER").and_then(|v| v.parse().ok()).unwrap_or(0), list_reveal: true, pos: [0; 4], target: [0; 4], anim_t: Instant::now(), scrollers: Vec::new(), goto: None, goto_row: None,
-            query: Vec::new(), sq: library::Query::default(), caret: 0, focus: false, caret_on: true, sb: searchbox::SearchState::new(),
+            query: Vec::new(), sq: library::Query::default(), caret: 0, focus: false, caret_on: true, sb: searchbox::SearchState::default(),
             pane: match env("RT_PANE").as_deref() { Some("lyrics") => Some(Pane::Lyrics), Some("queue") => Some(Pane::Queue), Some("eq") => Some(Pane::Eq), Some("keys") => Some(Pane::Keys), Some("about") => Some(Pane::About), _ => None },
             menu: env("RT_MENU").is_some(),
             queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, scan_again: false, out_drag: None, card_art: None, win_title: u64::MAX,
-            tick_ms: 250, lyr: LyrAnim::default(), artist_style: match env("RT_ARTIST").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, top_style: match env("RT_TOPBAR").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, tab_style: match env("RT_TABS").as_deref() { Some("b") => 1, Some("c") => 2, Some("d") => 3, _ => 0 }, bar_style: match env("RT_PLAYBAR").as_deref() { Some("a") => 0, Some("c") => 2, _ => 1 }, wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
+            tick_ms: 250, lyr: LyrAnim::default(), wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
             au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
             eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false, share: share::default_apps() },
             rng: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)) | 1,
@@ -948,7 +943,7 @@ impl App {
         if let Some(v) = env("RT_TAGEDIT") { app.tag_open(v.split(',').filter_map(|x| x.parse().ok()).collect()); }
         if env("RT_FOCUS").is_some() { app.focus = true; app.sug_refresh(); app.sb.pick = env("RT_PICK").and_then(|v| v.parse().ok()); }
         if app.open.is_some() && app.tab == 0 { app.reveal = true; }
-        app.icon = match app.top_style { 0 => icon_paths(30.0, 1.12), 2 => icon_paths(28.0, 1.12), _ => icon_paths(27.0, 1.0) };
+        app.icon = icon_paths(30.0, 1.12);
         if env("RT_CLICKOPEN").is_some() { app.reveal = false; app.show_panel = true; } // as if the cover was just clicked
         // testing: RT_SELALB=<rank>,<rank>.. chooses those albums of the Albums grid
         if let Some(v) = env("RT_SELALB") { for r in v.split(',').filter_map(|x| x.parse::<u64>().ok()) { if let Some(&al) = app.lib.ids(library::List::Albums, r, r + 1).first() { app.sel_albums.insert(al, r); } } app.album_list = Some(library::List::Albums); }
@@ -1639,15 +1634,15 @@ impl App {
         use std::mem::take;
         let px = self.canvas.bytes().to_vec();
         let keep = (self.tab, self.pos, self.target, take(&mut self.hits), take(&mut self.page_hits), take(&mut self.scrollers), take(&mut self.prefetch), self.prefetch_px,
-            self.drawn, take(&mut self.under), take(&mut self.tab_x), self.head_w, self.brand_w, self.hero.take(), self.panel_bg.take());
+            self.drawn, take(&mut self.under), take(&mut self.tab_x), self.head_w, self.hero.take(), self.panel_bg.take());
         self.tab = i;
         let cuts = (take(&mut self.cuts), take(&mut self.page_cuts));
         let _ = self.render();
         (self.cuts, self.page_cuts) = cuts;
-        (self.tab, self.pos, self.target, self.hits, self.page_hits, self.scrollers, self.prefetch, self.prefetch_px, self.drawn, self.under, self.tab_x, self.head_w, self.brand_w) =
-            (keep.0, keep.1, keep.2, keep.3, keep.4, keep.5, keep.6, keep.7, keep.8, keep.9, keep.10, keep.11, keep.12);
+        (self.tab, self.pos, self.target, self.hits, self.page_hits, self.scrollers, self.prefetch, self.prefetch_px, self.drawn, self.under, self.tab_x, self.head_w) =
+            (keep.0, keep.1, keep.2, keep.3, keep.4, keep.5, keep.6, keep.7, keep.8, keep.9, keep.10, keep.11);
         // the page on show keeps its own header band and panel surface (single slots: the warmed tab's are dropped)
-        self.hero = keep.13; self.panel_bg = keep.14;
+        self.hero = keep.12; self.panel_bg = keep.13;
         self.canvas.bytes().copy_from_slice(&px);
     }
 

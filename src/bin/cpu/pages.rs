@@ -406,9 +406,8 @@ impl App {
             if !v.inside(y, y + ROW_LIST) { continue; }
             let ar = self.lib.artist(a);
             let _ = cpx;
-            self.artist_under(25.0, y + 17.0, 11.0, false);
             self.artist_avatar(a, ar.pic, 14.0, y + 6.0, 22.0, if on { 1.0 } else { 0.72 });
-            self.artist_over(&ar, 25.0, y + 17.0, 11.0, false, on);
+            self.artist_ring(25.0, y + 17.0, 11.0, false, on);
             let count = w16(&thousands(ar.n_albums));
             let cw_ = self.text_w(&count, F_SMALL);
             texts.push(Text { s: count, font: F_SMALL, r: (LIST_W - 18.0 - cw_ - 4.0, y, LIST_W - 18.0, y + ROW_LIST), color: if on { T2 } else { T3 }, right: true, spacing: false });
@@ -442,7 +441,7 @@ impl App {
         let v = self.view(Region::Detail, TOP, bottom);
         // the text block beside the picture: where it ends (the art quiets down behind it)
         let pic = HERO_PIC;
-        let tx = ix + pic + 34.0 + if self.artist_style == 1 { 28.0 } else { 0.0 };
+        let tx = ix + pic + 34.0;
         let tw = (iw - pic - 34.0).min(760.0);
         let name = w16(&ar.name);
         let nw = self.text_w(&name, F_HERO).min(tw);
@@ -496,9 +495,8 @@ impl App {
         // picture (round when it's a real photo of the artist, else their biggest album's cover)
         let py = hy + HERO_PIC_Y;
         if py >= TOP - pic {
-            self.artist_under(ix + pic / 2.0, py + pic / 2.0, pic / 2.0, true);
             self.artist_avatar(sel, ar.pic, ix, py, pic, 1.0);
-            self.artist_over(&ar, ix + pic / 2.0, py + pic / 2.0, pic / 2.0, true, true);
+            self.artist_ring(ix + pic / 2.0, py + pic / 2.0, pic / 2.0, true, true);
         }
         // the name large, the stats, two lines of bio, then Play all and Shuffle: one block beside the picture
         if v.inside(by, by + 40.0) { texts.push(Text { s: name, font: F_HERO, r: (tx - 1.0, by, tx + nw + 2.0, by + 40.0), color: T1, right: false, spacing: false }); }
@@ -592,32 +590,9 @@ impl App {
         }
         if let Some(p) = pb.finish() { self.pm().stroke_path(&p, &painta(color, alpha), &ts::Stroke { width: w * s, line_cap: if sweep >= 359.0 { ts::LineCap::Butt } else { ts::LineCap::Round }, ..Default::default() }, ts::Transform::identity(), None); }
     }
-    /// Under an artist's picture (the vinyl look): a dark record with grooves around it.
-    unsafe fn artist_under(&mut self, cx: f32, cy: f32, r: f32, header: bool) {
-        if self.artist_style != 1 { return; }
-        let s = self.s;
-        let rr = r + if header { 26.0 } else { 4.0 };
-        if let Some(p) = ts::PathBuilder::from_circle(cx * s, cy * s, rr * s) { self.pm().fill_path(&p, &paint(0x0b0b0b, true), ts::FillRule::Winding, ts::Transform::identity(), None); }
-        let step = if header { 3.2 } else { 2.0 };
-        let mut g = r + 2.0;
-        while g < rr - 0.8 { self.arc(cx, cy, g, if header { 0.7 } else { 0.6 }, 0.0, 360.0, 0xffffff, 18); g += step; }
-        if header { self.arc(cx, cy, r + 14.0, 16.0, 300.0, 70.0, 0xffffff, 9); } // a soft sheen
-    }
-    /// Over an artist's picture: the groove halo's arc (header, and the chosen row), or the arc meter (how much of the
-    /// library is theirs: the artist with the most albums fills the ring).
-    unsafe fn artist_over(&mut self, ar: &library::ArtistRow, cx: f32, cy: f32, r: f32, header: bool, on: bool) {
-        match self.artist_style {
-            0 if header => self.arc(cx, cy, r + 6.0, 1.0, 0.0, 360.0, 0xffffff, 70),
-            0 if on => self.arc(cx, cy, r + 3.5, 1.6, 0.0, 270.0, 0xdadada, 230),
-            2 => {
-                let most = self.lib.artist(0).n_albums.max(1) as f32;
-                let share = (ar.n_albums as f32 / most).clamp(0.0, 1.0);
-                let (rr, w) = if header { (r + 9.0, 3.0) } else { (r + 3.5, 1.6) };
-                self.arc(cx, cy, rr, w, 0.0, 360.0, 0xffffff, if header { 34 } else { 26 });
-                self.arc(cx, cy, rr, w, 0.0, (share * 360.0).max(6.0), if header || on { 0xdadada } else { 0xa8a8a8 }, 255);
-            }
-            _ => {}
-        }
+    /// The ring around an artist's picture: thin and whole in the header, a bright arc on the chosen row.
+    unsafe fn artist_ring(&mut self, cx: f32, cy: f32, r: f32, header: bool, on: bool) {
+        if header { self.arc(cx, cy, r + 6.0, 1.0, 0.0, 360.0, 0xffffff, 70); } else if on { self.arc(cx, cy, r + 3.5, 1.6, 0.0, 270.0, 0xdadada, 230); }
     }
 
     /// The artist header's art, the same behind every artist: dark crystal shards, lit from the upper right, their
@@ -626,13 +601,11 @@ impl App {
     /// hundred and fifty filled triangles and their edges, nothing per pixel but the fade of its last rows.
     unsafe fn ensure_hero(&mut self, w: u32, h: u32) {
         if w == 0 || h == 0 { return; } // a window too narrow for the page has no band
-        if let Some(x) = &self.hero { if x.w == w && x.h == h && x.style == self.artist_style { return; } } // any artist: the art is the same
+        if let Some(x) = &self.hero { if x.w == w && x.h == h { return; } } // any artist: the art is the same
         let Some(mut img) = ts::Pixmap::new(w.max(1), h.max(1)) else { return };
         let s = self.s;
         let (wd, hd) = (w as f32 / s, h as f32 / s);
-        // testing: RT_HEROART=<picture> draws that picture as the header's art (cover-fit, fading out at the bottom)
-        if let Some(art) = std::env::var("RT_HEROART").ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| decode_fill(&self.wic, &b, w, h, 0.5)) { img = art; }
-        else { shards(&mut img, wd, hd, s); }
+        shards(&mut img, wd, hd, s);
         // the fade into the page: the last rows only (premultiplied, so every channel)
         let f0 = (h as f32 * HERO_FADE) as usize;
         for (y, row) in img.data_mut().chunks_exact_mut((w * 4) as usize).enumerate().skip(f0) {
@@ -640,7 +613,7 @@ impl App {
             let lut: [u8; 256] = std::array::from_fn(|v| (v as f32 * m).round() as u8);
             for ch in row.iter_mut() { *ch = lut[*ch as usize]; }
         }
-        self.hero = Some(Hero { w, h, img, style: self.artist_style });
+        self.hero = Some(Hero { w, h, img });
     }
 }
 

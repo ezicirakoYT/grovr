@@ -225,16 +225,14 @@ impl App {
         Some((paths, img, share))
     }
 
-    /// The drag's picture for these tracks: the covers fanned as a stack with a count (the user's pick; RT_DRAGSTYLE=a
-    /// shows the plain cover with a count, c a card with the cover and the names, as they were compared).
+    /// The drag's picture for these tracks: the covers fanned as a stack, with a count when there are several.
     pub(crate) unsafe fn drag_image(&mut self, tracks: &[u64]) -> Option<Image> {
         let n = tracks.len();
         if n == 0 { return None; }
-        let style = match std::env::var("RT_DRAGSTYLE").as_deref() { Ok("a") => 0, Ok("c") => 2, _ => 1 };
         let mut albums: Vec<u64> = Vec::new();
         for &t in tracks { let a = self.lib.track(t).album; if !albums.contains(&a) { albums.push(a); } }
         let s = self.s;
-        let (cw, ch) = match style { 0 => (150.0, 150.0), 1 => (176.0, 168.0), _ => (300.0, 104.0) };
+        let (cw, ch) = (176.0, 168.0);
         let (pw, ph) = ((cw * s).round() as u32, (ch * s).round() as u32);
         let mut canvas = self.new_canvas(pw, ph, s)?;
         let mut mask = ts::Pixmap::new(pw, ph)?;
@@ -247,15 +245,6 @@ impl App {
         (self.w, self.h) = (cw, ch);
         self.rect(0.0, 0.0, cw, ch, 0x000000); // what the mask leaves out; the shadow's colour
         let mut texts: Vec<Text> = Vec::new();
-        // the names: one track; a whole album; else how many, from what
-        let tr0 = self.lib.track(tracks[0]);
-        let al0 = self.lib.album(tr0.album);
-        let whole = albums.len() == 1 && n as u64 == al0.n_tracks && n > 1;
-        let secs: f32 = tracks.iter().map(|&t| self.lib.track(t).secs).sum();
-        let (l1, l2) = if n == 1 { (tr0.title.clone(), tr0.artist.clone()) } else if whole { (al0.title.clone(), al0.artist.clone()) }
-            else if albums.len() == 1 { (format!("{n} tracks"), al0.title.clone()) } else { (format!("{n} tracks"), format!("from {} albums", albums.len())) };
-        // the count once: the first line has it unless that's a whole album's title
-        let l3 = if n == 1 { fmt_time(secs) } else if whole { format!("{} tracks \u{00b7} {}", n, fmt_long(secs)) } else { fmt_long(secs) };
         let front = |me: &mut Self, mask: &mut ts::Pixmap, al: u64, cx: f32, cy: f32, size: f32, rot: f32, dim: f32, shadow: bool| me.drag_cover(mask, al, cx, cy, size, rot, dim, shadow);
         let badge_at = |me: &mut Self, mask: &mut ts::Pixmap, texts: &mut Vec<Text>, rx: f32, ty: f32| {
             if n < 2 { return; }
@@ -267,36 +256,15 @@ impl App {
             mask_rrect(mask, l, top, l + bw, top + bh, bh / 2.0, 1.0, me.s, ts::Transform::identity());
             texts.push(Text { s: t, font: F_SEMI, r: (l, top, l + bw, top + bh), color: 0x141414, right: false, spacing: false }.centered(tw));
         };
-        match style {
-            0 => {
-                let (size, cx, cy) = (112.0, cw / 2.0, ch / 2.0 + 4.0);
-                front(self, &mut mask, albums[0], cx, cy, size, 0.0, 1.0, true);
-                badge_at(self, &mut mask, &mut texts, cx + size / 2.0, cy - size / 2.0);
-            }
-            1 => {
-                let (size, cx, cy) = (108.0, cw / 2.0 - 2.0, ch / 2.0 + 8.0);
-                // the pile behind: the next albums' covers, else the same one, darker
-                if n > 1 {
-                    let back = |k: usize| albums.get(k).copied().unwrap_or(albums[0]);
-                    front(self, &mut mask, back(2), cx - 10.0, cy - 6.0, size, -9.0, 0.55, true);
-                    front(self, &mut mask, back(1), cx + 9.0, cy - 4.0, size, 6.0, 0.75, true);
-                }
-                front(self, &mut mask, albums[0], cx, cy, size, 0.0, 1.0, true);
-                badge_at(self, &mut mask, &mut texts, cx + size / 2.0 + 6.0, cy - size / 2.0 - 4.0);
-            }
-            _ => {
-                let (l, t, r, b) = (12.0, 12.0, cw - 12.0, ch - 12.0);
-                for k in (1..=4).rev() { let e = k as f32 * 2.5; mask_rrect(&mut mask, l - e * 0.5, t - e * 0.2 + 3.0, r + e * 0.5, b + e + 2.0, 10.0 + e, 0.07, s, ts::Transform::identity()); }
-                self.rrect(l, t, r, b, 10.0, 0x1f1f1f, 255);
-                mask_rrect(&mut mask, l, t, r, b, 10.0, 1.0, s, ts::Transform::identity());
-                let size = b - t - 16.0;
-                front(self, &mut mask, albums[0], l + 8.0 + size / 2.0, (t + b) / 2.0, size, 0.0, 1.0, false);
-                let tx = l + 8.0 + size + 14.0;
-                texts.push(Text { s: w16(&l1), font: F_BAR_TITLE, r: (tx, t + 10.0, r - 12.0, t + 30.0), color: T1, right: false, spacing: false });
-                texts.push(Text { s: w16(&l2), font: F_SMALL, r: (tx, t + 30.0, r - 12.0, t + 48.0), color: T2, right: false, spacing: false });
-                texts.push(Text { s: w16(&l3), font: F_SMALL, r: (tx, t + 48.0, r - 12.0, t + 66.0), color: T3, right: false, spacing: false });
-            }
+        let (size, cx, cy) = (108.0, cw / 2.0 - 2.0, ch / 2.0 + 8.0);
+        // the pile behind: the next albums' covers, else the same one, darker
+        if n > 1 {
+            let back = |k: usize| albums.get(k).copied().unwrap_or(albums[0]);
+            front(self, &mut mask, back(2), cx - 10.0, cy - 6.0, size, -9.0, 0.55, true);
+            front(self, &mut mask, back(1), cx + 9.0, cy - 4.0, size, 6.0, 0.75, true);
         }
+        front(self, &mut mask, albums[0], cx, cy, size, 0.0, 1.0, true);
+        badge_at(self, &mut mask, &mut texts, cx + size / 2.0 + 6.0, cy - size / 2.0 - 4.0);
         self.flush(&mut texts);
         // premultiplied: the drawing's colour times the mask's cover, all a little see-through
         const OPACITY: f32 = 0.9;
@@ -313,9 +281,8 @@ impl App {
         (self.strip, self.text_clip, self.paging) = (strip0, clip0, paging0);
         if let Ok(p) = std::env::var("RT_DRAGIMG") { let mut f = (pw.to_le_bytes(), ph.to_le_bytes()).0.to_vec(); f.extend(ph.to_le_bytes()); f.extend(&out); let _ = std::fs::write(&p, f); } // testing
         let bmp = premul_dib(&out, pw, ph)?;
-        // the pointer on the cover's middle (the card's cover in style c)
-        let (x, y) = if style == 2 { (((12.0 + 8.0 + 36.0) * s) as i32, (ph / 2) as i32) } else { ((pw / 2) as i32, (ph / 2) as i32) };
-        Some(Image { bmp, w: pw as i32, h: ph as i32, x, y })
+        // the pointer on the cover's middle
+        Some(Image { bmp, w: pw as i32, h: ph as i32, x: (pw / 2) as i32, y: (ph / 2) as i32 })
     }
 
     /// One cover in the drag's picture: rounded, turned `rot` degrees about its centre, darkened to `dim`, with a soft
