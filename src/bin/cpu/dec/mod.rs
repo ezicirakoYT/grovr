@@ -163,3 +163,5 @@ pub fn claims(path: &Path) -> bool { find(path).is_some() }
 
 /// Whether a file is one of ours (by its extension).
 pub fn handles(ext: &str) -> bool { REGISTRY.iter().any(|r| r.0.contains(&ext)) }
+/// Every extension Grovr's own decoders take.
+pub fn exts() -> impl Iterator<Item = &'static str> { REGISTRY.iter().flat_map(|r| r.0.iter().copied()) }

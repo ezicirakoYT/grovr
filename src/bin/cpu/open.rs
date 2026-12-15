@@ -4,6 +4,7 @@ use crate::*;
 use std::path::{Path, PathBuf};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::System::Threading::CreateMutexW;
 
 /// WM_COPYDATA's tag for paths handed over by a second launch ("GROV").
 pub const COPY_ID: usize = 0x4752_4f56;
@@ -15,9 +16,22 @@ fn lib_key(dir: &Path) -> isize { (dir.to_string_lossy().to_lowercase().bytes().
 /// Marks the window as the one showing this library.
 pub unsafe fn mark(hwnd: HWND, dir: &Path) { let _ = SetPropW(hwnd, PROP, HANDLE(lib_key(dir) as *mut c_void)); }
 
-/// A Grovr window already showing this library gets the paths (or, with none, is just brought to the front).
-/// Returns true when it did: this launch has nothing more to do.
-pub unsafe fn hand_over(dir: &Path, paths: &[PathBuf]) -> bool {
+/// How long arrivals wait for more (Explorer starts Grovr once per chosen file; they're played as one choice).
+pub const GATHER_MS: u32 = 300;
+pub const GATHER_TIMER: usize = 15;
+
+/// What a launch was asked to do: play these, or (--queue) add them to the queue.
+pub struct Launch { pub paths: Vec<PathBuf>, pub queue: bool }
+pub fn launch() -> Launch {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let queue = args.iter().any(|a| a == "--queue");
+    Launch { paths: args.into_iter().map(PathBuf::from).filter(|p| p.exists()).collect(), queue }
+}
+
+/// A Grovr window already showing this library gets the paths (or, with none, is just brought to the front). A
+/// launch while the first one is still starting (Explorer starts one per chosen file) waits for its window. Returns
+/// true when it handed over: this launch has nothing more to do.
+pub unsafe fn hand_over(dir: &Path, l: &Launch) -> bool {
     struct Find { key: isize, found: HWND }
     unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
         let f = &mut *(lp.0 as *mut Find);
@@ -26,10 +40,19 @@ pub unsafe fn hand_over(dir: &Path, paths: &[PathBuf]) -> bool {
         if String::from_utf16_lossy(&class[..n]) == "Grovr" && GetPropW(hwnd, PROP).0 as isize == f.key { f.found = hwnd; return FALSE; }
         TRUE
     }
-    let mut f = Find { key: lib_key(dir), found: HWND::default() };
-    let _ = EnumWindows(Some(each), LPARAM(&mut f as *mut Find as isize));
+    let find = || { let mut f = Find { key: lib_key(dir), found: HWND::default() }; let _ = EnumWindows(Some(each), LPARAM(&mut f as *mut Find as isize)); f.found };
+    // the first launch for this library holds this name while it runs (kept open until it ends)
+    let name = HSTRING::from(format!("Local\\GrovrStarting{:x}", lib_key(dir)));
+    let first = match CreateMutexW(None, false, &name) { Ok(h) => { let fresh = GetLastError() != ERROR_ALREADY_EXISTS; if !fresh { let _ = CloseHandle(h); } fresh } Err(_) => true };
+    let mut found = find();
+    if found.0.is_null() && !first {
+        for _ in 0..100 { std::thread::sleep(std::time::Duration::from_millis(50)); found = find(); if !found.0.is_null() { break; } }
+    }
+    let f = Find { key: 0, found };
     if f.found.0.is_null() { return false; }
-    let data: Vec<u16> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n").encode_utf16().collect();
+    let mut lines: Vec<String> = l.paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    if l.queue { lines.insert(0, QUEUE_MARK.into()); }
+    let data: Vec<u16> = lines.join("\n").encode_utf16().collect();
     let cds = COPYDATASTRUCT { dwData: COPY_ID, cbData: (data.len() * 2) as u32, lpData: data.as_ptr() as *mut c_void };
     // it may bring itself to the front (Windows lets only the app in front hand that on)
     let mut pid = 0u32;
@@ -39,12 +62,15 @@ pub unsafe fn hand_over(dir: &Path, paths: &[PathBuf]) -> bool {
     SendMessageTimeoutW(f.found, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 5000, Some(&mut r as *mut usize)).0 != 0
 }
 
-/// The paths a second launch handed over (None: not ours).
-pub unsafe fn received(lp: LPARAM) -> Option<Vec<PathBuf>> {
+/// The first line of a hand-over that queues instead of playing (no path starts with it).
+const QUEUE_MARK: &str = "\u{1}queue";
+/// What a second launch handed over (None: not ours).
+pub unsafe fn received(lp: LPARAM) -> Option<Launch> {
     let cds = &*(lp.0 as *const COPYDATASTRUCT);
     if cds.dwData != COPY_ID { return None; }
     let s = String::from_utf16_lossy(std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2));
-    Some(s.split('\n').filter(|x| !x.is_empty()).map(PathBuf::from).collect())
+    let queue = s.starts_with(QUEUE_MARK);
+    Some(Launch { paths: s.split('\n').filter(|x| !x.is_empty() && *x != QUEUE_MARK).map(PathBuf::from).collect(), queue })
 }
 
 /// The files dropped on the window.
@@ -70,6 +96,25 @@ fn expand(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 impl App {
+    /// Paths from a launch: gathered for a moment (more launches may follow, one per chosen file), then played or queued.
+    pub(crate) fn gather(&mut self, l: Launch) {
+        if l.paths.is_empty() { return; }
+        self.incoming.extend(l.paths.into_iter().map(|p| (p, l.queue)));
+        unsafe { SetTimer(self.hwnd, GATHER_TIMER, GATHER_MS, None); }
+    }
+    /// What was gathered: the ones to play play (several files in name order: one choice in Explorer), the ones to
+    /// queue join the end of the queue.
+    pub(crate) fn take_gathered(&mut self) {
+        unsafe { let _ = KillTimer(self.hwnd, GATHER_TIMER); }
+        let got = std::mem::take(&mut self.incoming);
+        let (q, mut play): (Vec<_>, Vec<_>) = got.into_iter().partition(|x| x.1);
+        if play.len() > 1 { play.sort_by_key(|x| x.0.to_string_lossy().to_lowercase()); play.dedup_by(|a, b| a.0 == b.0); }
+        let play: Vec<PathBuf> = play.into_iter().map(|x| x.0).collect();
+        if !play.is_empty() { self.open_paths(play); }
+        let ids: Vec<u64> = expand(&q.into_iter().map(|x| x.0).collect::<Vec<_>>()).iter().filter_map(|p| self.lib.track_by_path(p).or_else(|| self.lib.outside_track(p))).collect();
+        if !ids.is_empty() { self.enqueue(ids, false); }
+    }
+
     /// Plays files and folders from outside: one file plays with the rest of its album after it (outside the library:
     /// the rest of its folder), several play in the order given. Music the library doesn't have plays as it is, from
     /// memory: opening never adds folders to the library (Settings does that).
@@ -90,7 +135,9 @@ impl App {
                 return;
             }
         }
-        let ids: Vec<u64> = files.iter().filter_map(|p| id(self, p)).collect();
+        // the library's songs in its order (album by album, by number: its numbering follows that), then the rest
+        let mut ids: Vec<u64> = files.iter().filter_map(|p| id(self, p)).collect();
+        if paths.len() > 1 { ids.sort_by_key(|&t| (library::is_outside(t), if library::is_outside(t) { 0 } else { t })); }
         if !ids.is_empty() { self.play_list(ids, 0); }
     }
 }

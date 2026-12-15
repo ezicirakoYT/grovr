@@ -435,6 +435,13 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>, own: &Path) {
     }
 }
 /// A file Grovr plays (by its extension).
+/// Every audio extension Grovr plays (lower case, each once).
+pub(crate) fn audio_exts() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = AUDIO.iter().copied().chain(crate::dec::exts()).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
 pub(crate) fn is_audio(p: &Path) -> bool { let (p, _) = crate::dec::split_sub(p); p.extension().and_then(|e| e.to_str()).map(|e| { let e = e.to_ascii_lowercase(); AUDIO.contains(&e.as_str()) || crate::dec::handles(&e) }).unwrap_or(false) }
 /// Every audio file under a folder (opened from outside the library), in name order.
 pub(crate) fn audio_under(dir: &Path, out: &mut Vec<PathBuf>) { walk(dir, out, Path::new("")) }

@@ -36,6 +36,7 @@ mod tagw;
 mod tagedit;
 mod discord;
 mod share;
+mod integrate;
 mod tip;
 use library::Library;
 use windows::core::*;
@@ -806,7 +807,8 @@ struct App {
     menu: bool,
     // playback (simulated clock)
     queue: Queue, qi: u64, pos_s: f32, playing: bool,
-    scan_again: bool, // a rescan was asked for while one ran
+    scan_again: bool,
+    incoming: Vec<(std::path::PathBuf, bool)>, // paths from launches, gathered a moment (open.rs): (path, to queue) // a rescan was asked for while one ran
     out_drag: Option<drag::Pending>, // a press that may become dragging files out of the window
     card_art: Option<(u64, ts::Pixmap)>, // the taskbar preview card's art: (track, picture)
     win_title: u64, // the track the window title names (the taskbar preview and Alt+Tab show it)
@@ -910,7 +912,7 @@ impl App {
             query: Vec::new(), sq: library::Query::default(), caret: 0, focus: false, caret_on: true, sb: searchbox::SearchState::default(),
             pane: match env("RT_PANE").as_deref() { Some("lyrics") => Some(Pane::Lyrics), Some("queue") => Some(Pane::Queue), Some("eq") => Some(Pane::Eq), Some("keys") => Some(Pane::Keys), Some("about") => Some(Pane::About), _ => None },
             menu: env("RT_MENU").is_some(),
-            queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, scan_again: false, out_drag: None, card_art: None, win_title: u64::MAX,
+            queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, scan_again: false, incoming: Vec::new(), out_drag: None, card_art: None, win_title: u64::MAX,
             tick_ms: 250, lyr: LyrAnim::default(), wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
             au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
             eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false, share: share::default_apps() },
@@ -957,7 +959,7 @@ impl App {
         if !bench && app.lib.version() < scan::VERSION && !app.prefs.folders.is_empty() { app.start_scan(); }
         if !bench { share::tidy(); } // old small copies (songs shared into chats) go
         // files or folders Grovr was opened with (Explorer's "Open with", a double-click on a song)
-        if !bench { let args = launch_paths(); if !args.is_empty() { app.open_paths(args); } }
+        if !bench { app.gather(open::launch()); }
         if env("RT_EXCLUSIVE").is_some() { app.prefs.exclusive = true; app.sync_audio(); }
         if let Some(v) = env("RT_PLAY") {
             let (t, at) = v.split_once('@').map(|(t, a)| (t.to_string(), a.parse().unwrap_or(0.0))).unwrap_or((v.clone(), 0.0));
@@ -2008,7 +2010,7 @@ impl App {
         let num = |k: &str| get(k).and_then(|v| v.parse::<f64>().ok());
         let flag = |k: &str, d: bool| get(k).map_or(d, |v| v == "1");
         if let Some(v) = num("vol") { self.vol = (v as f32).clamp(0.0, 1.0); }
-        self.muted = flag("muted", false);
+        self.muted = flag("muted", false) || std::env::var("RT_MUTE").is_ok(); // (testing: RT_MUTE starts silent)
         if let Some(v) = get("eq") { for (i, x) in v.split(',').take(10).enumerate() { self.eq[i] = x.parse().unwrap_or(0); } }
         self.eq_on = flag("eq_on", false);
         self.prefs.gapless = flag("gapless", true);
@@ -2492,7 +2494,6 @@ unsafe fn make_fonts(dw: &IDWriteFactory) -> Result<Vec<Fmt>> {
 }
 
 /// The files and folders on the command line (those that exist).
-fn launch_paths() -> Vec<std::path::PathBuf> { std::env::args_os().skip(1).map(std::path::PathBuf::from).filter(|p| p.exists()).collect() }
 
 /// player.log next to the exe: only what was slow (a message over 40 ms, a frame over 30 ms), so a freeze on the user's
 /// machine can be read afterwards without logging every click.
@@ -2778,6 +2779,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         match r { Some(Some(r)) => { let _ = InvalidateRect(hwnd, Some(&r), false); } _ => repaint(hwnd) }
                     }
                     12 => { let _ = KillTimer(hwnd, 12); with_app(|a| a.start_scan()); }
+                    open::GATHER_TIMER => { with_app(|a| { a.take_gathered(); let _ = a.render(); }); repaint(hwnd); }
                     tip::TIP_TIMER => { if with_app(|a| a.tip_fire()) == Some(true) { repaint(hwnd); } }
                     side::Q_HOLD_TIMER => {
                         // an Up next row held long enough: it lifts, ready to be moved
@@ -2891,10 +2893,10 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 return LRESULT(0);
             }
             WM_COPYDATA => {
-                let Some(paths) = open::received(lp) else { return LRESULT(0) };
+                let Some(l) = open::received(lp) else { return LRESULT(0) };
                 if IsIconic(hwnd).as_bool() { let _ = ShowWindow(hwnd, SW_RESTORE); }
                 let _ = SetForegroundWindow(hwnd);
-                if !paths.is_empty() { with_app(|a| { a.open_paths(paths); let _ = a.render(); }); repaint(hwnd); }
+                with_app(|a| a.gather(l));
                 return LRESULT(1);
             }
             WM_DWMSENDICONICTHUMBNAIL => {
@@ -2961,6 +2963,9 @@ fn main() -> Result<()> {
             match share::convert(&it) { Ok(o) => println!("{} | {} bytes | {:.2} s", o.display(), std::fs::metadata(&o).map_or(0, |m| m.len()), t.elapsed().as_secs_f32()), Err(e) => println!("error: {e}") }
             return Ok(());
         }
+        // --register / --unregister: Grovr's place in Windows (the installer and uninstaller run these)
+        if std::env::args().any(|a| a == "--register") { return integrate::register(); }
+        if std::env::args().any(|a| a == "--unregister") { integrate::unregister(); return Ok(()); }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _ = windows::Win32::System::Ole::OleInitialize(None); // dragging files out of the window needs OLE
@@ -2968,7 +2973,7 @@ fn main() -> Result<()> {
         if let Ok(v) = std::env::var("RT_DRAGTEST") { for f in drag::test(&v.split(';').map(std::path::PathBuf::from).collect::<Vec<_>>()) { println!("{f}"); } return Ok(()); }
         // Grovr already open on this library: it takes what this launch was given, and this launch ends
         let lib_dir = library::find_dir();
-        if std::env::var("RT_BENCH").is_err() && open::hand_over(&lib_dir, &launch_paths()) { return Ok(()); }
+        if std::env::var("RT_BENCH").is_err() && open::hand_over(&lib_dir, &open::launch()) { return Ok(()); }
         let inst = GetModuleHandleW(None)?;
         let class = w!("Grovr");
         // the icon embedded by build.rs (resource 1): the taskbar's and Alt+Tab's
