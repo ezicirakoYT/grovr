@@ -32,6 +32,18 @@ fn set(path: &str, name: Option<&str>, value: &str) -> Result<()> {
     }
 }
 fn delete_tree(path: &str) { unsafe { let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(root(path))); let _ = windows::Win32::System::Registry::RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(root(path))); } }
+/// Deletes a key that holds nothing (no values, no keys): the ones register made that nobody else uses.
+fn delete_if_empty(path: &str) {
+    use windows::Win32::System::Registry::{RegDeleteKeyW, RegOpenKeyExW, RegQueryInfoKeyW, KEY_READ};
+    unsafe {
+        let mut k = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(root(path)), 0, KEY_READ, &mut k).is_err() { return; }
+        let (mut keys, mut values) = (0u32, 0u32);
+        let r = RegQueryInfoKeyW(k, PWSTR::null(), None, None, Some(&mut keys), None, None, Some(&mut values), None, None, None, None);
+        let _ = RegCloseKey(k);
+        if r.is_ok() && keys == 0 && values == 0 { let _ = RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(root(path))); }
+    }
+}
 fn delete_value(path: &str, name: &str) { unsafe { let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(root(path)), &HSTRING::from(name)); } }
 
 /// The formats Grovr is offered for.
@@ -102,13 +114,20 @@ pub fn unregister() {
     delete_tree(&format!(r"{CLASSES}\Applications\Grovr.exe"));
     delete_tree(r"Software\Grovr");
     delete_value(r"Software\RegisteredApplications", "Grovr");
-    for e in offered() { delete_value(&format!(r"{CLASSES}\.{e}\OpenWithProgids"), PROGID); }
+    for e in offered() {
+        delete_value(&format!(r"{CLASSES}\.{e}\OpenWithProgids"), PROGID);
+        delete_if_empty(&format!(r"{CLASSES}\.{e}\OpenWithProgids"));
+        delete_if_empty(&format!(r"{CLASSES}\.{e}"));
+    }
     for base in [r"SystemFileAssociations\audio", "Directory"] {
         delete_tree(&format!(r"{CLASSES}\{base}\shell\Grovr.Play"));
         delete_tree(&format!(r"{CLASSES}\{base}\shell\Grovr.Queue"));
+        delete_if_empty(&format!(r"{CLASSES}\{base}\shell"));
+        delete_if_empty(&format!(r"{CLASSES}\{base}"));
     }
     delete_tree(&format!(r"{HANDLERS}\Handlers\{AUTOPLAY}"));
     delete_value(&format!(r"{HANDLERS}\EventHandlers\PlayMusicFilesOnArrival"), AUTOPLAY);
+    delete_if_empty(&format!(r"{HANDLERS}\EventHandlers\PlayMusicFilesOnArrival"));
     delete_tree(APP_PATHS);
     changed();
 }
@@ -134,6 +153,11 @@ mod tests {
         }
     }
 
+    fn key_exists(path: &str) -> bool {
+        use windows::Win32::System::Registry::{RegOpenKeyExW, KEY_READ};
+        unsafe { let mut k = HKEY::default(); let ok = RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(root(path)), 0, KEY_READ, &mut k).is_ok(); if ok { let _ = RegCloseKey(k); } ok }
+    }
+
     /// Everything goes in, reads back, and comes out again — in a test key of its own, never the user's own settings.
     #[test]
     fn register_and_unregister() {
@@ -152,6 +176,7 @@ mod tests {
         assert_eq!(get(APP_PATHS, None), Some(exe));
         unregister();
         assert_eq!(get(r"Software\Classes\.flac\OpenWithProgids", Some("Grovr.Audio")), None);
+        assert!(!key_exists(r"Software\Classes\.flac"), "empty keys register made are gone");
         assert_eq!(get(r"Software\Classes\Grovr.Audio\shell\open\command", None), None);
         assert_eq!(get(r"Software\RegisteredApplications", Some("Grovr")), None);
         assert_eq!(get(APP_PATHS, None), None);

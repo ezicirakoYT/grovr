@@ -11,3 +11,4 @@ __pycache__/
 /assets/tracks.txt
 /assets/now.txt
 /tools/data.json
+/setup/target/

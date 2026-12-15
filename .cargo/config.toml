@@ -1,7 +1,5 @@
-# The C runtime goes into the exe (no Visual C++ Redistributable needed on the PC it runs on), so Grovr.exe can be
-# shared on its own.
-[target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+# The C runtime is the system's (vcruntime140.dll, which the installer puts beside Grovr.exe; the rest is part of
+# Windows 10 and 11), not merged into the exe.
 
 [env]
 # libopus 1.3 (audiopus_sys) declares an old CMake minimum that CMake 4 refuses without this

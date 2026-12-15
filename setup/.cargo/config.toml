@@ -1,0 +1,3 @@
+# The installer runs before anything is installed: its C runtime goes into it (Grovr.exe's comes beside it).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
