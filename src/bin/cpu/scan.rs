@@ -453,6 +453,25 @@ fn majority<'a>(it: impl Iterator<Item = &'a str> + Clone, n: usize) -> Option<S
     if it.clone().filter(|s| !s.is_empty()).count() * 2 < n { return None; }
     most_common(it)
 }
+/// The timed lines of the .lrc file beside a track ([mm:ss.xx] text), in the file's order.
+pub fn lrc(track: &Path) -> Vec<(f64, String)> {
+    let Ok(txt) = std::fs::read(track.with_extension("lrc")) else { return Vec::new() };
+    String::from_utf8_lossy(&txt).lines().filter_map(|ln| {
+        let (ts, text) = ln.trim().strip_prefix('[')?.split_once(']')?;
+        let (mm, ss) = ts.split_once(':')?;
+        let at = mm.parse::<f64>().ok()? * 60.0 + ss.parse::<f64>().ok()?;
+        (!text.trim().is_empty()).then(|| (at, text.trim().to_string()))
+    }).collect()
+}
+
+/// A file's tags as the scanner reads them (for one opened from outside the music folders); None when it can't be read.
+pub struct Tags { pub title: String, pub artist: String, pub album: String, pub album_artist: String, pub year: String, pub no: u32, pub secs: f64 }
+pub fn tags(p: &Path) -> Option<Tags> {
+    let (m, _) = read(p, false);
+    let tidy = |s: &str| if junk(s) { String::new() } else { clean(s) };
+    m.ok.then(|| Tags { title: clean(&m.title), artist: tidy(&m.artist), album: clean(&m.album), album_artist: tidy(&m.aa), year: clean(&m.year), no: m.no, secs: m.secs })
+}
+
 fn clean(s: &str) -> String { s.replace(['\r', '\n'], " ").trim().to_string() }
 fn junk(s: &str) -> bool { let t = s.trim().to_lowercase(); t.is_empty() || t == "<?>" || t == "unknown" }
 
@@ -824,22 +843,14 @@ fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Alb
             let tagless = (t.m.title.trim().is_empty() as i64) | ((junk(&t.m.artist) as i64) << 1) | ((t.m.album.trim().is_empty() as i64) << 2);
             st.execute(params![i as i64, aid[&t.album] as i64, pos[&src] as i64, t.m.disc.max(1) as i64, t.m.no as i64, t.title, t.artist, t.m.secs, t.fmt, nt, na, t.path.to_string_lossy(), sx, fd, gs.join("; "), gn, tagless]).map_err(e)?;
             if let Some(u) = user.get(&t.path) { ust.execute(params![i as i64, u[0], u[1], u[2], u[3], u[4]]).map_err(e)?; }
-            // lyrics: a .lrc file beside the track ([mm:ss.xx] lines)
-            if let Ok(txt) = std::fs::read(t.path.with_extension("lrc")) {
-                let mut ls = String::new();
-                for ln in String::from_utf8_lossy(&txt).lines() {
-                    let ln = ln.trim();
-                    let Some(rest) = ln.strip_prefix('[') else { continue };
-                    let Some((ts, text)) = rest.split_once(']') else { continue };
-                    let Some((mm, ss)) = ts.split_once(':') else { continue };
-                    if let (Ok(mm), Ok(ss)) = (mm.parse::<f64>(), ss.parse::<f64>()) { if !text.trim().is_empty() {
-                        lst.execute(params![i as i64, mm * 60.0 + ss, text.trim()]).map_err(e)?;
-                        if !ls.is_empty() { ls.push('|'); }
-                        ls.push_str(&norm(text));
-                    } }
-                }
-                if !ls.is_empty() { sls.execute(params![i as i64, ls]).map_err(e)?; }
+            // lyrics: a .lrc file beside the track
+            let mut ls = String::new();
+            for (at, text) in lrc(&t.path) {
+                lst.execute(params![i as i64, at, text]).map_err(e)?;
+                if !ls.is_empty() { ls.push('|'); }
+                ls.push_str(&norm(&text));
             }
+            if !ls.is_empty() { sls.execute(params![i as i64, ls]).map_err(e)?; }
         }
         let mut st = db.prepare("INSERT INTO artists VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)").map_err(e)?;
         let mut sa = db.prepare("INSERT INTO artist_albums VALUES(?1,?2,?3)").map_err(e)?;

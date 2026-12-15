@@ -151,9 +151,11 @@ impl App {
             self.render_settings();
             return;
         }
-        // the queue as files, to find it again in the new library
+        // the queue as files, to find it again in the new library (songs from outside keep their numbers and go along)
         let old_paths: Option<Vec<PathBuf>> = match &self.queue { Queue::List(v) if v.len() <= 200_000 => Some(v.iter().map(|&t| self.lib.path(t)).collect()), _ => None };
+        let old_ids: Vec<u64> = match &self.queue { Queue::List(v) => v.clone(), _ => Vec::new() };
         let next_path = self.next_q.and_then(|i| self.queue.get(i)).map(|t| self.lib.path(t));
+        let outside = self.lib.take_outside();
         drop(std::mem::replace(&mut self.lib, Library::empty()));
         let (db, new_db, old_db) = (dir.join("library.db"), dir.join("library.new.db"), dir.join("library.old.db"));
         let _ = std::fs::remove_file(&old_db);
@@ -170,13 +172,14 @@ impl App {
         let (ad, new_ad, old_ad) = (dir.join("artists"), dir.join("artists.new"), dir.join("artists.old"));
         if new_ad.exists() { let _ = std::fs::remove_dir_all(&old_ad); let _ = std::fs::rename(&ad, &old_ad); let _ = std::fs::rename(&new_ad, &ad); let _ = std::fs::remove_dir_all(&old_ad); }
         self.lib = Library::open();
+        self.lib.put_outside(outside);
         let by_path = self.lib.all_paths();
         let n = self.lib.n_tracks;
         match old_paths {
             Some(ps) => {
-                let cur = ps.get(self.qi as usize).cloned();
-                let v: Vec<u64> = ps.iter().filter_map(|p| by_path.get(p).copied()).collect();
-                self.qi = cur.and_then(|c| by_path.get(&c)).and_then(|id| v.iter().position(|x| x == id)).unwrap_or(0) as u64;
+                let new_id = |k: usize| if library::is_outside(old_ids[k]) { Some(old_ids[k]) } else { by_path.get(&ps[k]).copied() };
+                let v: Vec<u64> = (0..ps.len()).filter_map(new_id).collect();
+                self.qi = Some(self.qi as usize).filter(|&k| k < ps.len()).and_then(new_id).and_then(|id| v.iter().position(|&x| x == id)).unwrap_or(0) as u64;
                 self.queue = Queue::List(v);
             }
             None => { if let Queue::All { seed, .. } = self.queue { self.queue = Queue::All { n, seed }; self.qi = self.qi.min(n.saturating_sub(1)); } }
@@ -204,7 +207,7 @@ impl App {
         }
         if self.scan_msg.is_empty() { self.scan_msg = "Library updated.".into(); }
         // asked for again while it ran: once more (what was opened meanwhile plays after that one)
-        if std::mem::take(&mut self.scan_again) { self.start_scan(); } else { self.open_pending(); }
+        if std::mem::take(&mut self.scan_again) { self.start_scan(); }
         self.save_session();
         let _ = self.render();
         let _ = InvalidateRect(self.hwnd, None, false);

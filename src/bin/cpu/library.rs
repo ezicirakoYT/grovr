@@ -11,7 +11,14 @@ use std::rc::Rc;
 #[allow(dead_code)] // section and n_tracks: for the scanner and future views
 pub struct AlbumRow { pub title: String, pub artist: String, pub year: String, pub section: u64, pub cover: Option<u64>, pub n_tracks: u64, pub multi_disc: bool }
 #[allow(dead_code)]
-pub struct TrackRow { pub album: u64, pub disc: u16, pub no: u16, pub title: String, pub artist: String, pub secs: f32, pub format: String }
+/// Songs opened from outside the music folders: they play like the library's own but live only in memory (never in the
+/// database), numbered from OUTSIDE up so no library number is ever one of theirs. Each folder they're in is an album.
+pub const OUTSIDE: u64 = 1 << 62;
+pub fn is_outside(id: u64) -> bool { id & OUTSIDE != 0 }
+#[derive(Default)]
+pub struct Outside { tracks: Vec<(PathBuf, Rc<TrackRow>)>, albums: Vec<(PathBuf, Rc<AlbumRow>)>, marks: HashMap<u64, (bool, u8)> }
+
+pub struct TrackRow { pub album: u64, pub no: u16, pub title: String, pub artist: String, pub secs: f32, pub format: String }
 /// A folder of the library's real folder tree (folder 0 is the root). cover_album: the first album with art inside it.
 #[allow(dead_code)]
 pub struct FolderRow { pub parent: Option<u64>, pub name: String, pub n_folders: u64, pub n_tracks: u64, pub n_all: u64, pub cover_album: Option<u64> }
@@ -81,6 +88,7 @@ pub struct Library {
     discs: RefCell<HashMap<u64, Rc<Vec<(u16, u64)>>>>,
     first_cover: RefCell<HashMap<u64, Option<u64>>>,
     secs: RefCell<HashMap<u64, f64>>,
+    out: RefCell<Outside>,
 }
 
 /// A broad search is written in display order, a chunk at a time while the app is idle: the first screen is there at
@@ -279,7 +287,7 @@ impl Library {
         let v9 = ver.parse::<u32>().unwrap_or(1) >= 9;
         let v10 = ver.parse::<u32>().unwrap_or(1) >= 10;
         Library { db, dir, size, sections, n_albums, n_tracks, n_artists, n_genres, sort: 0, v9, v10, filtered: false, build: None, fake: std::env::var("RT_FAKE").ok().and_then(|v| v.replace(',', "").parse().ok()), counts: RefCell::default(),
-            albums: RefCell::default(), tracks: RefCell::default(), artists: RefCell::default(), genres: RefCell::default(), folders: RefCell::default(), discs: RefCell::default(), first_cover: RefCell::default(), secs: RefCell::default() }
+            albums: RefCell::default(), tracks: RefCell::default(), artists: RefCell::default(), genres: RefCell::default(), folders: RefCell::default(), discs: RefCell::default(), first_cover: RefCell::default(), secs: RefCell::default(), out: RefCell::default() }
     }
 
     /// The scanner version that wrote this library (the Python tools wrote 1).
@@ -313,6 +321,7 @@ impl Library {
     }
     /// A track's file: the library's root and the path stored relative to it.
     pub fn path(&self, id: u64) -> PathBuf {
+        if is_outside(id) { return self.out.borrow().tracks.get((id & !OUTSIDE) as usize).map(|t| t.0.clone()).unwrap_or_default(); }
         let id = if self.fake.is_some() { id % self.n_tracks.max(1) } else { id };
         let root: String = self.db.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0)).unwrap_or_default();
         let rel: String = self.db.query_row("SELECT path FROM tracks WHERE id=?", [id], |r| r.get(0)).unwrap_or_default();
@@ -324,6 +333,7 @@ impl Library {
     // ---------- rows (cached while they are on screen)
 
     pub fn album(&self, id: u64) -> Rc<AlbumRow> {
+        if is_outside(id) { if let Some(a) = self.out.borrow().albums.get((id & !OUTSIDE) as usize) { return a.1.clone(); } }
         if let Some(r) = self.albums.borrow().get(&id) { return r.clone(); }
         let r = Rc::new(self.db.query_row("SELECT title, artist, year, section, cover, n_tracks, multi_disc FROM albums WHERE id=?", [id], |r| Ok(AlbumRow {
             title: r.get(0)?, artist: r.get(1)?, year: r.get(2)?, section: r.get(3)?, cover: r.get::<_, i64>(4).ok().filter(|v| *v >= 0).map(|v| v as u64),
@@ -334,11 +344,12 @@ impl Library {
         r
     }
     pub fn track(&self, id: u64) -> Rc<TrackRow> {
+        if is_outside(id) { if let Some(t) = self.out.borrow().tracks.get((id & !OUTSIDE) as usize) { return t.1.clone(); } }
         let id = if self.fake.is_some() { id % self.n_tracks.max(1) } else { id };
         if let Some(r) = self.tracks.borrow().get(&id) { return r.clone(); }
-        let r = Rc::new(self.db.query_row("SELECT album, disc, no, title, artist, secs, format FROM tracks WHERE id=?", [id], |r| Ok(TrackRow {
-            album: r.get(0)?, disc: r.get(1)?, no: r.get(2)?, title: r.get(3)?, artist: r.get(4)?, secs: r.get::<_, f64>(5)? as f32, format: r.get(6)? }))
-            .unwrap_or(TrackRow { album: 0, disc: 1, no: 0, title: String::new(), artist: String::new(), secs: 0.0, format: String::new() }));
+        let r = Rc::new(self.db.query_row("SELECT album, no, title, artist, secs, format FROM tracks WHERE id=?", [id], |r| Ok(TrackRow {
+            album: r.get(0)?, no: r.get(1)?, title: r.get(2)?, artist: r.get(3)?, secs: r.get::<_, f64>(4)? as f32, format: r.get(5)? }))
+            .unwrap_or(TrackRow { album: 0, no: 0, title: String::new(), artist: String::new(), secs: 0.0, format: String::new() }));
         let mut c = self.tracks.borrow_mut();
         if c.len() > CACHE_MAX { c.clear(); }
         c.insert(id, r.clone());
@@ -406,9 +417,11 @@ impl Library {
         d
     }
     pub fn album_tracks(&self, album: u64) -> Vec<u64> {
+        if is_outside(album) { return self.out.borrow().tracks.iter().enumerate().filter(|(_, t)| t.1.album == album).map(|(i, _)| OUTSIDE | i as u64).collect(); }
         self.db.prepare_cached("SELECT id FROM tracks WHERE album=? ORDER BY pos").and_then(|mut s| s.query_map([album], |r| r.get(0))?.collect()).unwrap_or_default()
     }
     pub fn lyrics(&self, track: u64) -> Vec<(f32, String)> {
+        if is_outside(track) { return crate::scan::lrc(&self.path(track)).into_iter().map(|(t, s)| (t as f32, s)).collect(); }
         self.db.prepare_cached("SELECT t, text FROM lyrics WHERE track=? ORDER BY rowid").and_then(|mut s| s.query_map([track], |r| Ok((r.get::<_, f64>(0)? as f32, r.get(1)?)))?.collect()).unwrap_or_default()
     }
     /// A track by its normalized title within an album whose title starts with `album` (the trigram index finds it).
@@ -677,9 +690,37 @@ impl Library {
         self.build = Some(b);
     }
 
+    // ---------- songs from outside the music folders
+
+    /// A song from outside the music folders (the same one again for the same file), its tags read now. None when the
+    /// file can't be read.
+    pub fn outside_track(&self, p: &std::path::Path) -> Option<u64> {
+        if let Some(i) = self.out.borrow().tracks.iter().position(|t| t.0 == p) { return Some(OUTSIDE | i as u64); }
+        let tg = crate::scan::tags(p)?;
+        let folder = p.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+        let mut o = self.out.borrow_mut();
+        let album = OUTSIDE | match o.albums.iter().position(|a| a.0 == folder) {
+            Some(i) => i,
+            None => {
+                let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let artist = if tg.album_artist.is_empty() { tg.artist.clone() } else { tg.album_artist.clone() };
+                o.albums.push((folder, Rc::new(AlbumRow { title: if tg.album.is_empty() { name } else { tg.album.clone() }, artist, year: tg.year.clone(), section: 0, cover: None, n_tracks: 0, multi_disc: false })));
+                o.albums.len() - 1
+            }
+        } as u64;
+        let title = if tg.title.is_empty() { p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() } else { tg.title };
+        let format = p.extension().map(|e| e.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
+        o.tracks.push((p.to_path_buf(), Rc::new(TrackRow { album, no: tg.no as u16, title, artist: tg.artist, secs: tg.secs as f32, format })));
+        Some(OUTSIDE | (o.tracks.len() - 1) as u64)
+    }
+    /// The songs from outside, to carry over into a new library (a rescan keeps playing them).
+    pub fn take_outside(&self) -> Outside { std::mem::take(&mut *self.out.borrow_mut()) }
+    pub fn put_outside(&self, o: Outside) { *self.out.borrow_mut() = o; }
+
     // ---------- your marks on tracks (kept in the database)
 
     pub fn user(&self, track: u64) -> (bool, u8) {
+        if is_outside(track) { return self.out.borrow().marks.get(&track).copied().unwrap_or((false, 0)); }
         self.db.prepare_cached("SELECT loved, rating FROM user_tracks WHERE track=?").and_then(|mut st| st.query_row([track], |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? as u8)))).unwrap_or((false, 0))
     }
     /// The last session (settings, queue, position) as key/value text.
@@ -748,6 +789,7 @@ impl Library {
     }
     /// A track listened to: `whole` (past half of it, or four minutes) counts a play and when it was, else a skip.
     pub fn played(&self, track: u64, whole: bool) {
+        if is_outside(track) { return; }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let _ = self.db.execute("INSERT OR IGNORE INTO user_tracks(track) VALUES(?1)", [track]);
         let _ = if whole { self.db.execute("UPDATE user_tracks SET plays = coalesce(plays, 0) + 1, last_played = ?2 WHERE track = ?1", params![track, now]) }
@@ -785,6 +827,7 @@ impl Library {
             .and_then(|mut st| st.query_map([], |r| r.get::<_, i64>(0).map(|v| v as u64))?.collect()).unwrap_or_default()
     }
     pub fn set_user(&self, track: u64, loved: bool, rating: u8) {
+        if is_outside(track) { self.out.borrow_mut().marks.insert(track, (loved, rating)); return; }
         let _ = self.db.execute("INSERT INTO user_tracks(track, loved, rating) VALUES(?1, ?2, ?3) ON CONFLICT(track) DO UPDATE SET loved=?2, rating=?3", params![track, loved as i64, rating as i64]);
     }
 }

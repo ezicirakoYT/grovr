@@ -806,7 +806,6 @@ struct App {
     menu: bool,
     // playback (simulated clock)
     queue: Queue, qi: u64, pos_s: f32, playing: bool,
-    pending_open: Vec<std::path::PathBuf>, // opened from outside while the library didn't have it: plays after the rescan
     scan_again: bool, // a rescan was asked for while one ran
     out_drag: Option<drag::Pending>, // a press that may become dragging files out of the window
     card_art: Option<(u64, ts::Pixmap)>, // the taskbar preview card's art: (track, picture)
@@ -916,7 +915,7 @@ impl App {
             query: Vec::new(), sq: library::Query::default(), caret: 0, focus: false, caret_on: true, sb: searchbox::SearchState::new(),
             pane: match env("RT_PANE").as_deref() { Some("lyrics") => Some(Pane::Lyrics), Some("queue") => Some(Pane::Queue), Some("eq") => Some(Pane::Eq), Some("keys") => Some(Pane::Keys), Some("about") => Some(Pane::About), _ => None },
             menu: env("RT_MENU").is_some(),
-            queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, pending_open: Vec::new(), scan_again: false, out_drag: None, card_art: None, win_title: u64::MAX,
+            queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, scan_again: false, out_drag: None, card_art: None, win_title: u64::MAX,
             tick_ms: 250, lyr: LyrAnim::default(), artist_style: match env("RT_ARTIST").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, top_style: match env("RT_TOPBAR").as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 }, tab_style: match env("RT_TABS").as_deref() { Some("b") => 1, Some("c") => 2, Some("d") => 3, _ => 0 }, bar_style: match env("RT_PLAYBAR").as_deref() { Some("a") => 0, Some("c") => 2, _ => 1 }, wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
             au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
             eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false, share: share::default_apps() },
@@ -1986,7 +1985,16 @@ impl App {
     }
     /// What a launch picks up again: settings, volume, the equalizer, repeat/shuffle, the tab, the queue and where in it.
     fn save_session(&self) {
-        let q = match &self.queue { Queue::List(v) => format!("L{}", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")), Queue::All { n, seed } => format!("A{n},{seed}") };
+        // songs from outside the music folders live in memory only: the queue is saved without them
+        let (q, qi, pos) = match &self.queue {
+            Queue::List(v) => {
+                let kept: Vec<String> = v.iter().filter(|&&x| !library::is_outside(x)).map(|x| x.to_string()).collect();
+                let before = v.iter().take(self.qi as usize).filter(|&&x| !library::is_outside(x)).count();
+                let on_outside = v.get(self.qi as usize).is_some_and(|&x| library::is_outside(x));
+                (format!("L{}", kept.join(",")), before as u64, if on_outside { 0.0 } else { self.pos_s })
+            }
+            Queue::All { n, seed } => (format!("A{n},{seed}"), self.qi, self.pos_s),
+        };
         let eq = self.eq.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
         let p = &self.prefs;
         self.lib.save_state(&[
@@ -1995,7 +2003,7 @@ impl App {
             ("exclusive", (p.exclusive as u8).to_string()), ("bg", p.bg.to_string()), ("bg_path", p.bg_path.clone()), ("folders", p.folders.join("\n")), ("discord", (p.discord as u8).to_string()), ("share_apps", share::save_apps(&p.share)),
             ("repeat", self.repeat.to_string()), ("shuffle", (self.shuffle as u8).to_string()), ("tab", self.tab.to_string()),
             ("autodj", (self.autodj as u8).to_string()), ("dj", match &self.dj { Dj::Similar => "similar".to_string(), Dj::Library => "library".into(), Dj::Genre(g) => format!("genre:{g}"), Dj::Search(q) => format!("search:{q}") }),
-            ("queue", q), ("qi", self.qi.to_string()), ("pos", self.pos_s.to_string()),
+            ("queue", q), ("qi", qi.to_string()), ("pos", pos.to_string()),
         ]);
     }
     fn restore_session(&mut self) {
@@ -3040,6 +3048,12 @@ fn main() -> Result<()> {
                 let (lx, rx) = (28.0, app.w - 28.0);
                 app.settings_body(&mut t, lx, rx, 8.0 - sc);
                 app.flush(&mut t);
+            }
+            // RT_OPENPATHS=<path>;<path>..: open them as from Explorer; print the queue (o: from outside) and the music folders
+            if let Ok(v) = std::env::var("RT_OPENPATHS") {
+                app.open_paths(v.split(';').map(std::path::PathBuf::from).collect());
+                for i in 0..app.queue.len().min(40) { let Some(t) = app.queue.get(i) else { break }; let tr = app.lib.track(t); println!("{}{} {} | {} | {} | {}", if i == app.qi { ">" } else { " " }, if library::is_outside(t) { "o" } else { "l" }, tr.title, tr.artist, app.lib.album(tr.album).title, app.lib.path(t).display()); }
+                println!("folders: {:?}", app.prefs.folders);
             }
             // RT_QDRAG=<row>,<y> (with RT_PANE=queue) holds Up next's row (0: the one after the playing track) and moves
             // the pointer to y (DIPs)

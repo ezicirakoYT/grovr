@@ -70,47 +70,27 @@ fn expand(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 impl App {
-    /// Plays files and folders from outside: one file plays with the rest of its album after it, several play in
-    /// the order given. Music the library doesn't have yet is added first (its folder, when it's outside the music
-    /// folders) and plays once the rescan is done.
+    /// Plays files and folders from outside: one file plays with the rest of its album after it (outside the library:
+    /// the rest of its folder), several play in the order given. Music the library doesn't have plays as it is, from
+    /// memory: opening never adds folders to the library (Settings does that).
     pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>) {
         let files = expand(&paths);
-        if files.is_empty() { return; }
-        let ids: Vec<Option<u64>> = files.iter().map(|p| self.lib.track_by_path(p)).collect();
-        let found: Vec<u64> = ids.iter().flatten().copied().collect();
-        if found.len() < files.len() && self.pending_open.is_empty() {
-            for p in &paths { self.add_folder_for(p); }
-            self.pending_open = paths;
-            self.save_session();
-            self.start_scan();
-            return;
+        let id = |a: &App, p: &Path| a.lib.track_by_path(p).or_else(|| a.lib.outside_track(p));
+        if let ([one], [f]) = (paths.as_slice(), files.as_slice()) {
+            if one.is_file() {
+                let Some(t) = id(self, f) else { return };
+                let ids = if library::is_outside(t) {
+                    // its folder's songs in name order (each read once, the first time it's opened)
+                    let mut sib: Vec<PathBuf> = std::fs::read_dir(f.parent().unwrap_or(f)).map(|rd| rd.flatten().map(|e| e.path()).filter(|q| q.is_file() && crate::scan::is_audio(q)).collect()).unwrap_or_default();
+                    sib.sort_by_key(|q| q.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+                    sib.iter().filter_map(|q| if q == f { Some(t) } else { self.lib.outside_track(q) }).collect()
+                } else { self.lib.album_tracks(self.lib.track(t).album) };
+                let i = ids.iter().position(|&x| x == t).unwrap_or(0);
+                self.play_list(ids, i);
+                return;
+            }
         }
-        if found.is_empty() { return; }
-        if files.len() == 1 {
-            let t = found[0];
-            let ids = self.lib.album_tracks(self.lib.track(t).album);
-            let i = ids.iter().position(|&x| x == t).unwrap_or(0);
-            self.play_list(ids, i);
-        } else {
-            self.play_list(found, 0);
-        }
-    }
-
-    /// Music outside every music folder: its folder becomes one (a dropped folder itself, else the file's folder).
-    fn add_folder_for(&mut self, p: &Path) {
-        let dir = if p.is_dir() { p.to_path_buf() } else { p.parent().map(Path::to_path_buf).unwrap_or_default() };
-        let d = dir.to_string_lossy().to_lowercase();
-        let inside = self.prefs.folders.iter().any(|f| { let f = f.to_lowercase(); d == f || d.starts_with(&format!("{}\\", f.trim_end_matches('\\'))) });
-        if !inside && !d.is_empty() { self.prefs.folders.push(dir.to_string_lossy().into_owned()); }
-    }
-
-    /// After a rescan: plays what was opened while the library didn't have it yet.
-    pub(crate) fn open_pending(&mut self) {
-        let p = std::mem::take(&mut self.pending_open);
-        if p.is_empty() { return; }
-        // (pending_open is empty again now, so files still missing don't start another scan: the found ones play)
-        self.pending_open = vec![PathBuf::new()];
-        self.open_paths(p);
-        self.pending_open.clear();
+        let ids: Vec<u64> = files.iter().filter_map(|p| id(self, p)).collect();
+        if !ids.is_empty() { self.play_list(ids, 0); }
     }
 }
