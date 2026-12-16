@@ -111,33 +111,53 @@ impl App {
         if play.len() > 1 { play.sort_by_key(|x| x.0.to_string_lossy().to_lowercase()); play.dedup_by(|a, b| a.0 == b.0); }
         let play: Vec<PathBuf> = play.into_iter().map(|x| x.0).collect();
         if !play.is_empty() { self.open_paths(play); }
-        let ids: Vec<u64> = expand(&q.into_iter().map(|x| x.0).collect::<Vec<_>>()).iter().filter_map(|p| self.lib.track_by_path(p).or_else(|| self.lib.outside_track(p))).collect();
+        let files = expand(&q.into_iter().map(|x| x.0).collect::<Vec<_>>());
+        let ids: Vec<u64> = files.iter().filter_map(|p| self.lib.track_by_path(p).or_else(|| self.lib.outside_track(p, false))).collect();
         if !ids.is_empty() { self.enqueue(ids, false); }
+        self.read_outside();
     }
 
-    /// Plays files and folders from outside: one file plays with the rest of its album after it (outside the library:
-    /// the rest of its folder), several play in the order given. Music the library doesn't have plays as it is, from
-    /// memory: opening never adds folders to the library (Settings does that).
+    /// Plays files and folders from outside: one file plays with the rest of its album after it (a song the library
+    /// doesn't have plays alone), several play in the order given (the library's in its order). Music the library
+    /// doesn't have plays from memory: opening never adds folders to the library (Settings does that).
     pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>) {
         let files = expand(&paths);
-        let id = |a: &App, p: &Path| a.lib.track_by_path(p).or_else(|| a.lib.outside_track(p));
-        if let ([one], [f]) = (paths.as_slice(), files.as_slice()) {
-            if one.is_file() {
-                let Some(t) = id(self, f) else { return };
-                let ids = if library::is_outside(t) {
-                    // its folder's songs in name order (each read once, the first time it's opened)
-                    let mut sib: Vec<PathBuf> = std::fs::read_dir(f.parent().unwrap_or(f)).map(|rd| rd.flatten().map(|e| e.path()).filter(|q| q.is_file() && crate::scan::is_audio(q)).collect()).unwrap_or_default();
-                    sib.sort_by_key(|q| q.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-                    sib.iter().filter_map(|q| if q == f { Some(t) } else { self.lib.outside_track(q) }).collect()
-                } else { self.lib.album_tracks(self.lib.track(t).album) };
-                let i = ids.iter().position(|&x| x == t).unwrap_or(0);
-                self.play_list(ids, i);
-                return;
+        // (songs from outside: the first is read now, the others start as file names and are read after)
+        let ids: Vec<u64> = files.iter().enumerate().filter_map(|(k, p)| self.lib.track_by_path(p).or_else(|| self.lib.outside_track(p, k == 0))).collect();
+        match (paths.as_slice(), ids.as_slice()) {
+            ([one], [t]) if one.is_file() && !library::is_outside(*t) => {
+                let album = self.lib.album_tracks(self.lib.track(*t).album);
+                let i = album.iter().position(|x| x == t).unwrap_or(0);
+                self.play_list(album, i);
             }
+            _ if !ids.is_empty() => {
+                let mut ids = ids;
+                if paths.len() > 1 { ids.sort_by_key(|&t| (library::is_outside(t), if library::is_outside(t) { 0 } else { t })); }
+                self.play_list(ids, 0);
+            }
+            _ => {}
         }
-        // the library's songs in its order (album by album, by number: its numbering follows that), then the rest
-        let mut ids: Vec<u64> = files.iter().filter_map(|p| id(self, p)).collect();
-        if paths.len() > 1 { ids.sort_by_key(|&t| (library::is_outside(t), if library::is_outside(t) { 0 } else { t })); }
-        if !ids.is_empty() { self.play_list(ids, 0); }
+        self.read_outside();
+    }
+
+    /// Reads the tags of the songs from outside still shown by their file names, on a thread of its own; the window
+    /// fills them in as they come (WM_OUTSIDE).
+    pub(crate) fn read_outside(&mut self) {
+        let list = self.lib.outside_unread();
+        if list.is_empty() { return; }
+        let (done, hwnd) = (self.outside_done.clone(), self.hwnd.0 as isize);
+        let _ = std::thread::Builder::new().name("outside tags".into()).spawn(move || {
+            for (k, (id, p)) in list.iter().enumerate() {
+                if let Some(t) = crate::scan::tags(p) { done.lock().unwrap().push((*id, t)); }
+                if k % 50 == 49 || k + 1 == list.len() { unsafe { let _ = PostMessageW(HWND(hwnd as _), WM_OUTSIDE, WPARAM(0), LPARAM(0)); } }
+            }
+        });
+    }
+    /// Tags that came in: the rows show them.
+    pub(crate) fn outside_arrived(&mut self) {
+        let got = std::mem::take(&mut *self.outside_done.lock().unwrap());
+        for (id, t) in got { self.lib.outside_fill(id, t); }
     }
 }
+/// Posted when a batch of outside songs' tags is read.
+pub const WM_OUTSIDE: u32 = 0x8000 + 15;

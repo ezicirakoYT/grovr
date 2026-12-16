@@ -808,6 +808,7 @@ struct App {
     // playback (simulated clock)
     queue: Queue, qi: u64, pos_s: f32, playing: bool,
     scan_again: bool,
+    outside_done: std::sync::Arc<std::sync::Mutex<Vec<(u64, scan::Tags)>>>, // outside songs' tags read off the thread (open.rs)
     incoming: Vec<(std::path::PathBuf, bool)>, // paths from launches, gathered a moment (open.rs): (path, to queue) // a rescan was asked for while one ran
     out_drag: Option<drag::Pending>, // a press that may become dragging files out of the window
     card_art: Option<(u64, ts::Pixmap)>, // the taskbar preview card's art: (track, picture)
@@ -912,7 +913,7 @@ impl App {
             query: Vec::new(), sq: library::Query::default(), caret: 0, focus: false, caret_on: true, sb: searchbox::SearchState::default(),
             pane: match env("RT_PANE").as_deref() { Some("lyrics") => Some(Pane::Lyrics), Some("queue") => Some(Pane::Queue), Some("eq") => Some(Pane::Eq), Some("keys") => Some(Pane::Keys), Some("about") => Some(Pane::About), _ => None },
             menu: env("RT_MENU").is_some(),
-            queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, scan_again: false, incoming: Vec::new(), out_drag: None, card_art: None, win_title: u64::MAX,
+            queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, scan_again: false, outside_done: Default::default(), incoming: Vec::new(), out_drag: None, card_art: None, win_title: u64::MAX,
             tick_ms: 250, lyr: LyrAnim::default(), wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
             au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
             eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false, share: share::default_apps() },
@@ -2911,6 +2912,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             // the media flyout's buttons and seek bar, and the hardware media keys (media.rs)
             media::WM_SMTC => { if media::message(wp, lp) { repaint(hwnd); } return LRESULT(0); }
             WM_APPCOMMAND => { if let Some(drawn) = media::app_command(lp) { if drawn { repaint(hwnd); } return LRESULT(1); } }
+            open::WM_OUTSIDE => { with_app(|a| { a.outside_arrived(); let _ = a.render(); }); repaint(hwnd); return LRESULT(0); }
             WM_ART => { with_app(|a| { let _ = a.render(); }); repaint(hwnd); return LRESULT(0); }
             audio::WM_AUDIO => {
                 let full = with_app(|a| a.audio_event(wp.0 & 0xff, (wp.0 >> 8) as u32, lp.0 as u64));

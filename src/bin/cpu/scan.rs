@@ -711,7 +711,7 @@ const INDEXES: &str = "
 CREATE INDEX albums_title ON albums(o_title); CREATE INDEX albums_year ON albums(o_year); CREATE INDEX albums_added ON albums(o_added);
 CREATE INDEX albums_s_artist ON albums(section, s_artist); CREATE INDEX albums_s_title ON albums(section, s_title);
 CREATE INDEX albums_s_year ON albums(section, s_year); CREATE INDEX albums_s_added ON albums(section, s_added);
-CREATE INDEX tracks_album ON tracks(album, pos); CREATE INDEX artist_albums_album ON artist_albums(album);
+CREATE INDEX tracks_album ON tracks(album, pos); CREATE INDEX tracks_path ON tracks(path COLLATE NOCASE); CREATE INDEX artist_albums_album ON artist_albums(album);
 CREATE INDEX lyrics_track ON lyrics(track); CREATE INDEX folder_children_child ON folder_children(child); CREATE INDEX genre_albums_album ON genre_albums(album);
 ";
 

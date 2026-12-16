@@ -16,7 +16,7 @@ pub struct AlbumRow { pub title: String, pub artist: String, pub year: String, p
 pub const OUTSIDE: u64 = 1 << 62;
 pub fn is_outside(id: u64) -> bool { id & OUTSIDE != 0 }
 #[derive(Default)]
-pub struct Outside { tracks: Vec<(PathBuf, Rc<TrackRow>)>, albums: Vec<(PathBuf, Rc<AlbumRow>)>, marks: HashMap<u64, (bool, u8)> }
+pub struct Outside { tracks: Vec<(PathBuf, Rc<TrackRow>)>, by_path: HashMap<PathBuf, usize>, albums: Vec<(PathBuf, Rc<AlbumRow>)>, marks: HashMap<u64, (bool, u8)>, unread: Vec<u64> }
 
 pub struct TrackRow { pub album: u64, pub no: u16, pub title: String, pub artist: String, pub secs: f32, pub format: String }
 /// A folder of the library's real folder tree (folder 0 is the root). cover_album: the first album with art inside it.
@@ -276,6 +276,8 @@ impl Library {
         }
         // a small page cache (4 MB) and temp tables on disk: memory stays flat whatever the library's size
         let _ = db.execute_batch("PRAGMA cache_size=-4096; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;");
+        // finding a track by its file (an opened file, a rescan's queue): libraries scanned before the index have it made
+        let _ = db.execute_batch("CREATE INDEX IF NOT EXISTS tracks_path ON tracks(path COLLATE NOCASE);");
         let one = |q: &str| db.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64;
         // ids are dense (0..n), so the counts are the largest id + 1: an index seek, not a 10M-row count
         let (n_albums, n_tracks, n_artists) = (one("SELECT coalesce(max(id) + 1, 0) FROM albums"), one("SELECT coalesce(max(id) + 1, 0) FROM tracks"), one("SELECT coalesce(max(id) + 1, 0) FROM artists"));
@@ -692,11 +694,12 @@ impl Library {
 
     // ---------- songs from outside the music folders
 
-    /// A song from outside the music folders (the same one again for the same file), its tags read now. None when the
-    /// file can't be read.
-    pub fn outside_track(&self, p: &std::path::Path) -> Option<u64> {
-        if let Some(i) = self.out.borrow().tracks.iter().position(|t| t.0 == p) { return Some(OUTSIDE | i as u64); }
-        let tg = crate::scan::tags(p)?;
+    /// A song from outside the music folders (the same one again for the same file). `now`: its tags are read now
+    /// (None when the file can't be read); else it starts as its file name and the tags come later (outside_unread,
+    /// outside_fill: a folder of a thousand songs mustn't hold the window while every file is read).
+    pub fn outside_track(&self, p: &std::path::Path, now: bool) -> Option<u64> {
+        if let Some(&i) = self.out.borrow().by_path.get(p) { return Some(OUTSIDE | i as u64); }
+        let tg = if now { crate::scan::tags(p)? } else { crate::scan::Tags { title: String::new(), artist: String::new(), album: String::new(), album_artist: String::new(), year: String::new(), no: 0, secs: 0.0 } };
         let folder = p.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
         let mut o = self.out.borrow_mut();
         let album = OUTSIDE | match o.albums.iter().position(|a| a.0 == folder) {
@@ -711,7 +714,24 @@ impl Library {
         let title = if tg.title.is_empty() { p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() } else { tg.title };
         let format = p.extension().map(|e| e.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
         o.tracks.push((p.to_path_buf(), Rc::new(TrackRow { album, no: tg.no as u16, title, artist: tg.artist, secs: tg.secs as f32, format })));
-        Some(OUTSIDE | (o.tracks.len() - 1) as u64)
+        let i = o.tracks.len() - 1;
+        o.by_path.insert(p.to_path_buf(), i);
+        let id = OUTSIDE | (o.tracks.len() - 1) as u64;
+        if !now { o.unread.push(id); }
+        Some(id)
+    }
+    /// The songs from outside whose tags are still to be read (taken: whoever takes them reads them).
+    pub fn outside_unread(&self) -> Vec<(u64, PathBuf)> {
+        let mut o = self.out.borrow_mut();
+        let ids = std::mem::take(&mut o.unread);
+        ids.into_iter().filter_map(|id| o.tracks.get((id & !OUTSIDE) as usize).map(|t| (id, t.0.clone()))).collect()
+    }
+    /// A song's tags, read off the window's thread.
+    pub fn outside_fill(&self, id: u64, tg: crate::scan::Tags) {
+        let mut o = self.out.borrow_mut();
+        let Some(t) = o.tracks.get_mut((id & !OUTSIDE) as usize) else { return };
+        let title = if tg.title.is_empty() { t.1.title.clone() } else { tg.title };
+        t.1 = Rc::new(TrackRow { album: t.1.album, no: tg.no as u16, title, artist: tg.artist, secs: tg.secs as f32, format: t.1.format.clone() });
     }
     /// The songs from outside, to carry over into a new library (a rescan keeps playing them).
     pub fn take_outside(&self) -> Outside { std::mem::take(&mut *self.out.borrow_mut()) }

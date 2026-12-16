@@ -143,7 +143,7 @@ impl App {
         let mut sliding = false;
         // an empty library (a first launch): no title, no times — nothing is loaded
         let nothing = self.lib.n_tracks == 0;
-        let lines = if nothing { Vec::new() } else { vec![(format!("{} - {}", tr.artist, tr.title), F_BAR_TITLE, T1, b.title), (al.title.clone(), F_BODY, T2, b.album)] };
+        let lines = if nothing { Vec::new() } else { vec![(if tr.artist.is_empty() { tr.title.clone() } else { format!("{} - {}", tr.artist, tr.title) }, F_BAR_TITLE, T1, b.title), (al.title.clone(), F_BODY, T2, b.album)] };
         for (line, font, color, bx) in lines {
             let w = w16(&line);
             let tw = self.text_w(&w, font);
