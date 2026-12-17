@@ -89,7 +89,11 @@ pub struct Library {
     first_cover: RefCell<HashMap<u64, Option<u64>>>,
     secs: RefCell<HashMap<u64, f64>>,
     out: RefCell<Outside>,
+    plays: RefCell<Vec<(u64, bool, i64)>>, // plays and skips not written yet: (track, whole, when)
 }
+
+/// A library let go (a rescan replaced it, the app ends) writes what it noted first.
+impl Drop for Library { fn drop(&mut self) { self.flush_plays(); } }
 
 /// A broad search is written in display order, a chunk at a time while the app is idle: the first screen is there at
 /// once and the rest fills in (the counts grow) without ever freezing the window. Lists: 0 albums, 1 artists, 2 tracks.
@@ -289,7 +293,7 @@ impl Library {
         let v9 = ver.parse::<u32>().unwrap_or(1) >= 9;
         let v10 = ver.parse::<u32>().unwrap_or(1) >= 10;
         Library { db, dir, size, sections, n_albums, n_tracks, n_artists, n_genres, sort: 0, v9, v10, filtered: false, build: None, fake: std::env::var("RT_FAKE").ok().and_then(|v| v.replace(',', "").parse().ok()), counts: RefCell::default(),
-            albums: RefCell::default(), tracks: RefCell::default(), artists: RefCell::default(), genres: RefCell::default(), folders: RefCell::default(), discs: RefCell::default(), first_cover: RefCell::default(), secs: RefCell::default(), out: RefCell::default() }
+            albums: RefCell::default(), tracks: RefCell::default(), artists: RefCell::default(), genres: RefCell::default(), folders: RefCell::default(), discs: RefCell::default(), first_cover: RefCell::default(), secs: RefCell::default(), out: RefCell::default(), plays: RefCell::default() }
     }
 
     /// The scanner version that wrote this library (the Python tools wrote 1).
@@ -300,6 +304,19 @@ impl Library {
     pub fn all_paths(&self) -> HashMap<PathBuf, u64> {
         let root = PathBuf::from(self.root());
         self.db.prepare("SELECT id, path FROM tracks").and_then(|mut s| s.query_map([], |r| Ok((root.join(r.get::<_, String>(1)?), r.get::<_, i64>(0)? as u64)))?.collect()).unwrap_or_default()
+    }
+    /// Tracks' artists as search keys (norm), in one query (the scanner stored them): to keep an artist's songs apart.
+    pub fn artist_keys(&self, ids: &[u64]) -> HashMap<u64, String> {
+        let mut m: HashMap<u64, String> = HashMap::new();
+        let (out, lib): (Vec<u64>, Vec<u64>) = ids.iter().partition(|&&t| is_outside(t));
+        for t in out { m.insert(t, norm(&self.track(t).artist)); }
+        for c in lib.chunks(500) {
+            let list = c.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+            if let Ok(mut st) = self.db.prepare(&format!("SELECT id, na FROM tracks WHERE id IN ({list})")) {
+                if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))) { m.extend(rows.flatten()); }
+            }
+        }
+        m
     }
     /// The track of a file, if the library has it.
     pub fn track_by_path(&self, p: &std::path::Path) -> Option<u64> {
@@ -731,7 +748,14 @@ impl Library {
         let mut o = self.out.borrow_mut();
         let Some(t) = o.tracks.get_mut((id & !OUTSIDE) as usize) else { return };
         let title = if tg.title.is_empty() { t.1.title.clone() } else { tg.title };
-        t.1 = Rc::new(TrackRow { album: t.1.album, no: tg.no as u16, title, artist: tg.artist, secs: tg.secs as f32, format: t.1.format.clone() });
+        let (album, format) = (t.1.album, t.1.format.clone());
+        // its album was made from the file name alone: the first tags that name it name it
+        let ai = (album & !OUTSIDE) as usize;
+        let artist = if tg.album_artist.is_empty() { tg.artist.clone() } else { tg.album_artist.clone() };
+        o.tracks[(id & !OUTSIDE) as usize].1 = Rc::new(TrackRow { album, no: tg.no as u16, title, artist: tg.artist, secs: tg.secs as f32, format });
+        if let Some(al) = o.albums.get(ai).map(|a| a.1.clone()).filter(|a| a.artist.is_empty() && a.year.is_empty() && (!tg.album.is_empty() || !artist.is_empty())) {
+            o.albums[ai].1 = Rc::new(AlbumRow { title: if tg.album.is_empty() { al.title.clone() } else { tg.album }, artist, year: tg.year, section: al.section, cover: al.cover, n_tracks: al.n_tracks, multi_disc: al.multi_disc });
+        }
     }
     /// The songs from outside, to carry over into a new library (a rescan keeps playing them).
     pub fn take_outside(&self) -> Outside { std::mem::take(&mut *self.out.borrow_mut()) }
@@ -749,6 +773,7 @@ impl Library {
         self.db.prepare("SELECT key, value FROM state").and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).unwrap_or_default()
     }
     pub fn save_state(&self, kv: &[(&str, String)]) {
+        self.flush_plays();
         let _ = self.db.execute("CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT)", []);
         let _ = self.db.execute_batch("BEGIN");
         for (k, v) in kv { let _ = self.db.execute("INSERT INTO state(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=?2", params![k, v]); }
@@ -771,6 +796,7 @@ impl Library {
     /// Songs Auto DJ may pick next (about `n`, at random): their artist, when last heard, and how much they're wanted
     /// (loved and highly rated more, often skipped less).
     pub fn dj_candidates(&self, from: DjFrom, n: usize) -> Vec<Cand> {
+        self.flush_plays(); // (when a song was last heard counts)
         let cond = match from {
             DjFrom::Library => {
                 // ids are dense: a random sample of them, without reading the whole table
@@ -808,15 +834,33 @@ impl Library {
             .and_then(|mut st| st.query_map([g], |r| r.get::<_, i64>(0).map(|v| v as u64))?.collect()).unwrap_or_default()
     }
     /// A track listened to: `whole` (past half of it, or four minutes) counts a play and when it was, else a skip.
+    /// Noted now, written a moment later with any others (flush_plays): a write waits for the disk, and a track
+    /// change mustn't.
     pub fn played(&self, track: u64, whole: bool) {
         if is_outside(track) { return; }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let _ = self.db.execute("INSERT OR IGNORE INTO user_tracks(track) VALUES(?1)", [track]);
-        let _ = if whole { self.db.execute("UPDATE user_tracks SET plays = coalesce(plays, 0) + 1, last_played = ?2 WHERE track = ?1", params![track, now]) }
-            else { self.db.execute("UPDATE user_tracks SET skips = coalesce(skips, 0) + 1 WHERE track = ?1", [track]) };
+        self.plays.borrow_mut().push((track, whole, now));
+    }
+    /// Whether plays noted at least `secs` ago are waiting to be written.
+    pub fn plays_waiting(&self, secs: i64) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        self.plays.borrow().first().is_some_and(|p| now - p.2 >= secs)
+    }
+    /// Writes the noted plays and skips, together (one wait for the disk).
+    pub fn flush_plays(&self) {
+        let v = std::mem::take(&mut *self.plays.borrow_mut());
+        if v.is_empty() { return; }
+        let _ = self.db.execute_batch("BEGIN");
+        for (track, whole, at) in v {
+            let _ = self.db.execute("INSERT OR IGNORE INTO user_tracks(track) VALUES(?1)", [track]);
+            let _ = if whole { self.db.execute("UPDATE user_tracks SET plays = coalesce(plays, 0) + 1, last_played = ?2 WHERE track = ?1", params![track, at]) }
+                else { self.db.execute("UPDATE user_tracks SET skips = coalesce(skips, 0) + 1 WHERE track = ?1", [track]) };
+        }
+        let _ = self.db.execute_batch("COMMIT");
     }
     /// A smart list's tracks (at most `max`), in its order.
     pub fn smart(&self, k: Smart, max: u64) -> Vec<u64> {
+        self.flush_plays(); // (the lists of plays count the ones just heard)
         let u = "LEFT JOIN user_tracks u ON u.track = t.id";
         let q = match k {
             // the 50 newest albums' tracks, album by album

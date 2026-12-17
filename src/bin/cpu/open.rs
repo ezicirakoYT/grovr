@@ -16,7 +16,7 @@ fn lib_key(dir: &Path) -> isize { (dir.to_string_lossy().to_lowercase().bytes().
 /// Marks the window as the one showing this library.
 pub unsafe fn mark(hwnd: HWND, dir: &Path) { let _ = SetPropW(hwnd, PROP, HANDLE(lib_key(dir) as *mut c_void)); }
 
-/// How long arrivals wait for more (Explorer starts Grovr once per chosen file; they're played as one choice).
+/// How long after an open more launches join it (Explorer starts Grovr once per chosen file: they're one choice).
 pub const GATHER_MS: u32 = 300;
 pub const GATHER_TIMER: usize = 15;
 
@@ -96,34 +96,50 @@ fn expand(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 impl App {
-    /// Paths from a launch: gathered for a moment (more launches may follow, one per chosen file), then played or queued.
+    /// Paths from a launch. To queue: they join the queue. To play: the first launch's play at once; Explorer starts
+    /// one launch per chosen file, so those that follow within a moment (GATHER_MS after the last) join them: the
+    /// queue becomes all of them in order, around the song already playing (it isn't started again).
     pub(crate) fn gather(&mut self, l: Launch) {
         if l.paths.is_empty() { return; }
-        self.incoming.extend(l.paths.into_iter().map(|p| (p, l.queue)));
+        if l.queue {
+            let ids = self.ids_of(&expand(&l.paths));
+            if !ids.is_empty() { self.enqueue(ids, false); }
+            self.read_outside();
+            return;
+        }
+        match &mut self.burst {
+            Some((_, more)) => more.extend(l.paths),
+            None => { self.open_paths(l.paths.clone()); self.burst = Some((l.paths, Vec::new())); }
+        }
         unsafe { SetTimer(self.hwnd, GATHER_TIMER, GATHER_MS, None); }
     }
-    /// What was gathered: the ones to play play (several files in name order: one choice in Explorer), the ones to
-    /// queue join the end of the queue.
+    /// The moment after an open is over: launches that came in it join the song playing.
     pub(crate) fn take_gathered(&mut self) {
         unsafe { let _ = KillTimer(self.hwnd, GATHER_TIMER); }
-        let got = std::mem::take(&mut self.incoming);
-        let (q, mut play): (Vec<_>, Vec<_>) = got.into_iter().partition(|x| x.1);
-        if play.len() > 1 { play.sort_by_key(|x| x.0.to_string_lossy().to_lowercase()); play.dedup_by(|a, b| a.0 == b.0); }
-        let play: Vec<PathBuf> = play.into_iter().map(|x| x.0).collect();
-        if !play.is_empty() { self.open_paths(play); }
-        let files = expand(&q.into_iter().map(|x| x.0).collect::<Vec<_>>());
-        let ids: Vec<u64> = files.iter().filter_map(|p| self.lib.track_by_path(p).or_else(|| self.lib.outside_track(p, false))).collect();
-        if !ids.is_empty() { self.enqueue(ids, false); }
+        let Some((mut all, more)) = self.burst.take() else { return };
+        if more.is_empty() { return; }
+        all.extend(more);
+        all.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+        all.dedup();
+        let mut ids = self.ids_of(&expand(&all));
+        ids.sort_by_key(|&t| (library::is_outside(t), if library::is_outside(t) { 0 } else { t }));
+        let cur = self.cur();
+        match ids.iter().position(|&t| t == cur) {
+            Some(i) if self.shuffle => { ids.remove(i); let mut v = vec![cur]; v.extend(self.spread(ids, Some(cur))); self.queue = Queue::List(v); self.qi = 0; }
+            Some(i) => { self.queue = Queue::List(ids); self.qi = i as u64; }
+            None => { self.play_list(ids, 0); self.read_outside(); return; }
+        }
+        self.send_next();
         self.read_outside();
     }
+    /// The tracks of these files: the library's, else songs from outside (as file names: their tags come after).
+    fn ids_of(&self, files: &[PathBuf]) -> Vec<u64> { files.iter().filter_map(|p| self.lib.track_by_path(p).or_else(|| self.lib.outside_track(p, false))).collect() }
 
     /// Plays files and folders from outside: one file plays with the rest of its album after it (a song the library
     /// doesn't have plays alone), several play in the order given (the library's in its order). Music the library
     /// doesn't have plays from memory: opening never adds folders to the library (Settings does that).
     pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>) {
-        let files = expand(&paths);
-        // (songs from outside: the first is read now, the others start as file names and are read after)
-        let ids: Vec<u64> = files.iter().enumerate().filter_map(|(k, p)| self.lib.track_by_path(p).or_else(|| self.lib.outside_track(p, k == 0))).collect();
+        let ids = self.ids_of(&expand(&paths));
         match (paths.as_slice(), ids.as_slice()) {
             ([one], [t]) if one.is_file() && !library::is_outside(*t) => {
                 let album = self.lib.album_tracks(self.lib.track(*t).album);

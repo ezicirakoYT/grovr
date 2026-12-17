@@ -807,9 +807,9 @@ struct App {
     menu: bool,
     // playback (simulated clock)
     queue: Queue, qi: u64, pos_s: f32, playing: bool,
-    scan_again: bool,
+    scan_again: bool, // a rescan was asked for while one ran
     outside_done: std::sync::Arc<std::sync::Mutex<Vec<(u64, scan::Tags)>>>, // outside songs' tags read off the thread (open.rs)
-    incoming: Vec<(std::path::PathBuf, bool)>, // paths from launches, gathered a moment (open.rs): (path, to queue) // a rescan was asked for while one ran
+    burst: Option<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>)>, // opened just now, and what more launches brought since (open.rs)
     out_drag: Option<drag::Pending>, // a press that may become dragging files out of the window
     card_art: Option<(u64, ts::Pixmap)>, // the taskbar preview card's art: (track, picture)
     win_title: u64, // the track the window title names (the taskbar preview and Alt+Tab show it)
@@ -913,7 +913,7 @@ impl App {
             query: Vec::new(), sq: library::Query::default(), caret: 0, focus: false, caret_on: true, sb: searchbox::SearchState::default(),
             pane: match env("RT_PANE").as_deref() { Some("lyrics") => Some(Pane::Lyrics), Some("queue") => Some(Pane::Queue), Some("eq") => Some(Pane::Eq), Some("keys") => Some(Pane::Keys), Some("about") => Some(Pane::About), _ => None },
             menu: env("RT_MENU").is_some(),
-            queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, scan_again: false, outside_done: Default::default(), incoming: Vec::new(), out_drag: None, card_art: None, win_title: u64::MAX,
+            queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, scan_again: false, outside_done: Default::default(), burst: None, out_drag: None, card_art: None, win_title: u64::MAX,
             tick_ms: 250, lyr: LyrAnim::default(), wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
             au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
             eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false, share: share::default_apps() },
@@ -1775,8 +1775,9 @@ impl App {
     fn spread(&mut self, ids: Vec<u64>, before: Option<u64>) -> Vec<u64> {
         let mut by: Vec<(String, Vec<u64>)> = Vec::new();
         let mut at: HashMap<String, usize> = HashMap::new();
+        let keys = self.lib.artist_keys(&ids);
         for t in ids {
-            let a = library::norm(&self.lib.track(t).artist);
+            let a = keys.get(&t).cloned().unwrap_or_default();
             let k = *at.entry(a.clone()).or_insert_with(|| { by.push((a, Vec::new())); by.len() - 1 });
             by[k].1.push(t);
         }
@@ -2774,6 +2775,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                             if ms != a.tick_ms { a.tick_ms = ms; let _ = SetTimer(hwnd, 2, ms, None); }
                             let changed = a.tick();
                             a.presence_sync();
+                            if a.lib.plays_waiting(2) { a.lib.flush_plays(); } // written a little after the track changed
                             let lyr = a.pane == Some(Pane::Lyrics) && a.lyric_index() != a.lyric_line;
                             if changed || lyr { let _ = a.render(); None } else { a.bar_frame(); Some(a.bar_rect()) }
                         });
@@ -2897,7 +2899,11 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let Some(l) = open::received(lp) else { return LRESULT(0) };
                 if IsIconic(hwnd).as_bool() { let _ = ShowWindow(hwnd, SW_RESTORE); }
                 let _ = SetForegroundWindow(hwnd);
-                with_app(|a| a.gather(l));
+                let t = Instant::now();
+                let open = with_app(|a| { a.gather(l); let o = t.elapsed(); let _ = a.render(); o });
+                repaint(hwnd);
+                // testing: how long a hand-over took to handle, and the frame's parts (RT_PERF)
+                if std::env::var_os("RT_PERF").is_some() { let prof = with_app(|a| a.prof.clone()).unwrap_or_default(); stall_log(format!("open: {:.2} ms to queue and start, {:.2} ms with the frame {:?}", open.unwrap_or_default().as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3, prof)); }
                 return LRESULT(1);
             }
             WM_DWMSENDICONICTHUMBNAIL => {
