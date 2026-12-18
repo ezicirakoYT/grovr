@@ -7,7 +7,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 
 /// The settings window: its handle, frame buffer, scale, what's clickable, and how far it's scrolled.
-pub struct SetWin { pub hwnd: HWND, pub canvas: Canvas, pub s: f32, pub hits: Vec<((f32, f32, f32, f32), Click)>, pub scroll: f32, pub content_h: f32 }
+pub struct SetWin { pub hwnd: HWND, pub canvas: Canvas, pub s: f32, pub hits: Vec<((f32, f32, f32, f32), Click)>, pub scroll: f32, pub content_h: f32, pub page: usize }
 
 /// What a click in the settings window needs done once the app is released (a dialog runs its own message loop).
 pub enum SetAct { Redraw, PickFolder, PickPicture }
@@ -23,10 +23,10 @@ impl App {
             let wc = WNDCLASSW { lpfnWndProc: Some(settings_proc), hInstance: inst.into(), hIcon: LoadIconW(inst, PCWSTR(1 as *const u16)).unwrap_or_default(), lpszClassName: w!("GrovrSettings"), hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(), ..Default::default() };
             RegisterClassW(&wc);
         }
-        // 600 x 700 DIPs of content, centred over the player
+        // the pages under their tabs, 620 x 620 DIPs, centred over the player
         let s = self.s;
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX;
-        let mut r = RECT { left: 0, top: 0, right: (600.0 * s) as i32, bottom: (700.0 * s) as i32 };
+        let mut r = RECT { left: 0, top: 0, right: (620.0 * s) as i32, bottom: (620.0 * s) as i32 };
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), (s * 96.0) as u32);
         let (ow, oh) = (r.right - r.left, r.bottom - r.top);
         let mut m = RECT::default();
@@ -41,7 +41,7 @@ impl App {
         let mut cr = RECT::default();
         let _ = GetClientRect(hwnd, &mut cr);
         let Some(canvas) = self.new_canvas((cr.right - cr.left).max(1) as u32, (cr.bottom - cr.top).max(1) as u32, s) else { let _ = DestroyWindow(hwnd); return };
-        self.setwin = Some(SetWin { hwnd, canvas, s, hits: Vec::new(), scroll: 0.0, content_h: 0.0 });
+        self.setwin = Some(SetWin { hwnd, canvas, s, hits: Vec::new(), scroll: 0.0, content_h: 0.0, page: 0 });
         self.render_settings();
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
@@ -73,11 +73,9 @@ impl App {
         let pm_full = (self.canvas.w, self.canvas.h);
         if let Some(r) = ts::Rect::from_ltrb(0.0, 0.0, pm_full.0 as f32, pm_full.1 as f32) { self.pm().fill_rect(r, &paint(PAGE, false), ts::Transform::identity(), None); }
         let mut texts = Vec::new();
-        let (lx, rx) = (28.0, self.w - 28.0);
-        let bottom = self.settings_body(&mut texts, lx, rx, 8.0 - sw.scroll);
-        self.flush(&mut texts);
+        let bottom = self.settings_view(&mut texts, sw.page, sw.scroll);
         if self.drop.as_ref().is_some_and(|d| d.settings) { self.draw_drop(&mut texts); self.flush(&mut texts); }
-        sw.content_h = bottom + sw.scroll + 24.0;
+        sw.content_h = bottom + 24.0;
         sw.hits = std::mem::take(&mut self.hits);
         if sw.s != s0 { let _ = self.scratch.target.SetPixelsPerDip(s0); }
         std::mem::swap(&mut self.canvas, &mut sw.canvas);
@@ -102,6 +100,13 @@ impl App {
                 Click::AddFolder => Some(SetAct::PickFolder),
                 Click::ChooseBg => Some(SetAct::PickPicture),
                 Click::RemoveFolder(i) => { if (i as usize) < self.prefs.folders.len() && self.prefs.folders.len() > 1 { self.prefs.folders.remove(i as usize); self.start_scan(); self.watch_folders(); } Some(SetAct::Redraw) }
+                Click::SetPage(p) => { if let Some(sw) = &mut self.setwin { sw.page = p as usize; sw.scroll = 0.0; } Some(SetAct::Redraw) }
+                Click::Also(i) => {
+                    let id = self.au.sh.devices.lock().unwrap().get(i as usize).map(|d| d.0.clone());
+                    if let Some(id) = id { if let Some(k) = self.prefs.also.iter().position(|x| *x == id) { self.prefs.also.remove(k); } else { self.prefs.also.push(id); } }
+                    self.sync_also();
+                    Some(SetAct::Redraw)
+                }
                 Click::RemoveShare(i) => { if (i as usize) < self.prefs.share.len() { self.prefs.share.remove(i as usize); } Some(SetAct::Redraw) }
                 Click::Rescan => { self.start_scan(); Some(SetAct::Redraw) }
                 Click::Block => None,

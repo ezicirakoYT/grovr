@@ -678,7 +678,7 @@ enum Click {
     TagField(u8), TagCover(u8), TagSave, TagCancel, // the tag editor's field, cover buttons (0 change, 1 remove), Save, Cancel // the search box's ×, a suggestion, a recent search's ×, the suggestions' surface
     // Tile: an album and its rank in the grid's list
     Tile(u64, u64), PanelClose, PanelPlay(u64), Track(u64, u64, u8), ArtistRow(u64), ArtistPlay(u64), ArtistShuffle(u64),
-    SideClose, Toggle(u8), Pick(u8), DropItem(u8), EqOn, CtxItem(usize), AddFolder, RemoveFolder(u8), RemoveShare(u8), Rescan, ChooseBg, EqReset, EqBand(u8), QueueRow(u64), Goto, Folder(u64), Lyric(u32),
+    SideClose, Toggle(u8), Pick(u8), DropItem(u8), EqOn, CtxItem(usize), AddFolder, RemoveFolder(u8), RemoveShare(u8), SetPage(u8), Also(u8), Rescan, ChooseBg, EqReset, EqBand(u8), QueueRow(u64), Goto, Folder(u64), Lyric(u32),
     Prev, PlayPause, Next, Heart, Star(u8), Seek, Vol, Mute, Shuffle, Repeat, Lyrics, Queue, EqPane,
     Thumb(Region),
     Pl(playlists::PlClick), // the Playlists tab's list and header
@@ -698,7 +698,7 @@ enum Act { Play, PlayNext, Queue, Album, Artist, Folder, AddTo, Unlist, Rename, 
 enum Dj { Similar, Library, Genre(String), Search(String) }
 
 /// bg: 0 the faceted texture, 1 plain, 2 a picture (bg_path); folders: the music folders the library is scanned from
-struct Prefs { gapless: bool, replay: usize, device: Option<String>, exclusive: bool, bg: u8, bg_path: String, folders: Vec<String>, discord: bool, share: Vec<share::App> }
+struct Prefs { gapless: bool, replay: usize, device: Option<String>, exclusive: bool, bg: u8, bg_path: String, folders: Vec<String>, discord: bool, share: Vec<share::App>, also: Vec<String> }
 
 /// What's playing next. A list (an album, an artist), or the whole library shuffled — that one is a seeded
 /// permutation computed on demand, so shuffling 10M tracks costs no memory.
@@ -916,7 +916,7 @@ impl App {
             queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, scan_again: false, outside_done: Default::default(), burst: None, out_drag: None, card_art: None, win_title: u64::MAX,
             tick_ms: 250, lyr: LyrAnim::default(), wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
             au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
-            eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false, share: share::default_apps() },
+            eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false, share: share::default_apps(), also: Vec::new() },
             rng: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)) | 1,
             lyrics: None, lyric_line: None,
             hits: Vec::new(), page_hits: Vec::new(), paging: false, full_gen: 0, scroll_ms: 0.0, tab_x: Vec::new(), head_w: (0.0, 0.0, 0.0, 0.0), hot: Hot::None, tracking: false, live: false, drag: None, qdrag: None,
@@ -1954,6 +1954,8 @@ impl App {
         }
     }
     /// Tells the engine about volume, equalizer and settings changes (before every frame; nothing when nothing moved).
+    /// The devices playing along with the main one (Settings > Audio > Also play on).
+    pub(crate) fn sync_also(&self) { self.au.set_also(self.prefs.also.clone()); }
     fn sync_audio(&mut self) {
         let now = (if self.muted { 0.0 } else { self.vol }, self.eq_on, self.eq, self.prefs.replay, self.prefs.gapless, self.prefs.device.clone(), self.prefs.exclusive);
         if self.synced.as_ref() == Some(&now) { return; }
@@ -1999,7 +2001,7 @@ impl App {
         self.lib.save_state(&[
             ("vol", self.vol.to_string()), ("muted", (self.muted as u8).to_string()), ("eq", eq), ("eq_on", (self.eq_on as u8).to_string()),
             ("gapless", (p.gapless as u8).to_string()), ("replay", p.replay.to_string()), ("device", p.device.clone().unwrap_or_default()),
-            ("exclusive", (p.exclusive as u8).to_string()), ("bg", p.bg.to_string()), ("bg_path", p.bg_path.clone()), ("folders", p.folders.join("\n")), ("discord", (p.discord as u8).to_string()), ("share_apps", share::save_apps(&p.share)),
+            ("exclusive", (p.exclusive as u8).to_string()), ("bg", p.bg.to_string()), ("bg_path", p.bg_path.clone()), ("folders", p.folders.join("\n")), ("discord", (p.discord as u8).to_string()), ("share_apps", share::save_apps(&p.share)), ("also", p.also.join("\n")),
             ("repeat", self.repeat.to_string()), ("shuffle", (self.shuffle as u8).to_string()), ("tab", self.tab.to_string()),
             ("autodj", (self.autodj as u8).to_string()), ("dj", match &self.dj { Dj::Similar => "similar".to_string(), Dj::Library => "library".into(), Dj::Genre(g) => format!("genre:{g}"), Dj::Search(q) => format!("search:{q}") }),
             ("queue", q), ("qi", qi.to_string()), ("pos", pos.to_string()),
@@ -2020,6 +2022,8 @@ impl App {
         self.prefs.device = get("device").filter(|d| !d.is_empty());
         self.prefs.exclusive = flag("exclusive", false);
         self.prefs.discord = flag("discord", false);
+        self.prefs.also = get("also").map(|v| v.split('\n').filter(|x| !x.is_empty()).map(String::from).collect()).unwrap_or_default();
+        self.sync_also();
         self.prefs.share = get("share_apps").map(|v| share::load_apps(&v)).unwrap_or_else(share::default_apps);
         self.prefs.bg = num("bg").map_or(if flag("texture", true) { 0 } else { 1 }, |v| (v as u8).min(2));
         self.prefs.bg_path = get("bg_path").unwrap_or_default();
@@ -2107,7 +2111,7 @@ impl App {
             Click::SearchClear => { self.q_clear(); self.focus = true; self.sug_refresh(); }
             Click::Sug(i) => { self.sug_go(i as usize); }
             Click::RecentDel(i) => { self.recent_del(i as usize); }
-            Click::RemoveFolder(_) | Click::RemoveShare(_) | Click::Rescan | Click::ChooseBg => {}
+            Click::RemoveFolder(_) | Click::RemoveShare(_) | Click::SetPage(_) | Click::Also(_) | Click::Rescan | Click::ChooseBg => {}
             Click::Lyrics => self.toggle_pane(Pane::Lyrics),
             Click::Queue => self.toggle_pane(Pane::Queue),
             Click::EqPane => self.toggle_pane(Pane::Eq),
@@ -3053,9 +3057,10 @@ fn main() -> Result<()> {
                 let (w, h) = (app.canvas.w as f32, app.canvas.h as f32);
                 if let Some(r) = ts::Rect::from_ltrb(0.0, 0.0, w, h) { app.pm().fill_rect(r, &paint(PAGE, false), ts::Transform::identity(), None); }
                 let mut t = Vec::new();
-                let (lx, rx) = (28.0, app.w - 28.0);
-                app.settings_body(&mut t, lx, rx, 8.0 - sc);
-                app.flush(&mut t);
+                let page = std::env::var("RT_SETPAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                // RT_ALSO=<device id>: that device shown as playing along
+                if let Ok(id) = std::env::var("RT_ALSO") { app.prefs.also.push(id); }
+                app.settings_view(&mut t, page, sc);
             }
             // RT_OPENPATHS=<path>;<path>..: open them as from Explorer; print the queue (o: from outside) and the music folders
             if let Ok(v) = std::env::var("RT_OPENPATHS") {

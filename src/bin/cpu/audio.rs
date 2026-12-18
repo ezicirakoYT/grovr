@@ -78,6 +78,10 @@ pub struct Shared {
     /// The output devices (id, name), filled once by the output thread; and what the output is doing, for Settings.
     pub devices: Mutex<Vec<(String, String)>>,
     pub status: Mutex<String>,
+    /// More devices playing the same (Settings: "Also play on"), and a count that changes with them.
+    also: Mutex<Vec<String>>, also_ver: AtomicU32,
+    /// The main device's id as it is now (the system default resolved), so Settings doesn't offer it again.
+    pub main_id: Mutex<String>,
 }
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
@@ -97,7 +101,7 @@ impl Engine {
             space: Condvar::new(), wake, hwnd: hwnd.0 as isize,
             vol: AtomicU32::new(1f32.to_bits()), paused: AtomicBool::new(true),
             gen: AtomicU32::new(0), track: AtomicU64::new(u64::MAX), frames: AtomicU64::new(0), rate: AtomicU32::new(44100),
-            devices: Mutex::new(Vec::new()), status: Mutex::new(String::new()),
+            devices: Mutex::new(Vec::new()), status: Mutex::new(String::new()), also: Mutex::new(Vec::new()), also_ver: AtomicU32::new(0), main_id: Mutex::new(String::new()),
         });
         let (tx, rx) = channel();
         let s = sh.clone();
@@ -113,6 +117,11 @@ impl Engine {
     pub fn set_eq(&self, on: bool, gains: [i8; 10]) {
         let mut st = self.sh.st.lock().unwrap();
         if st.eq != (on, gains) { st.eq = (on, gains); st.eq_ver += 1; }
+    }
+    /// The devices that play along with the main one (by id); the main device itself is never one of them.
+    pub fn set_also(&self, ids: Vec<String>) {
+        let mut a = self.sh.also.lock().unwrap();
+        if *a != ids { *a = ids; self.sh.also_ver.fetch_add(1, Relaxed); drop(a); self.sh.wake(); }
     }
     pub fn set_output(&self, device: Option<String>, exclusive: bool) {
         let mut st = self.sh.st.lock().unwrap();
@@ -511,7 +520,8 @@ const PKEY_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_d
 
 fn wfx(rate: u32, ch: u16, bits: u16, valid: u16, float: bool) -> WAVEFORMATEXTENSIBLE {
     let block = ch * bits / 8;
-    let mask = match ch { 1 => 0x4, 2 => 0x3, 4 => 0x33, 6 => 0x3f, 8 => 0x63f, _ => 0 };
+    // the speaker layout: the usual ones, else the first `ch` positions (a device with 16 channels refuses none)
+    let mask = match ch { 1 => 0x4, 2 => 0x3, 4 => 0x33, 6 => 0x3f, 8 => 0x63f, n => ((1u64 << n.min(18)) - 1) as u32 };
     WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX { wFormatTag: 0xfffe, nChannels: ch, nSamplesPerSec: rate, nAvgBytesPerSec: rate * block as u32, nBlockAlign: block, wBitsPerSample: bits, cbSize: 22 },
         Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: valid }, dwChannelMask: mask, SubFormat: if float { SUB_FLOAT } else { SUB_PCM },
@@ -572,16 +582,27 @@ unsafe fn open_out(en: &IMMDeviceEnumerator, output: &(Option<String>, bool), f:
             return Some(Out { client, render, fmt: f, dch, sample, frames, started: false, slot: true });
         }
     }
-    let client = dev.Activate::<IAudioClient>(CLSCTX_ALL, None).ok()?;
-    let w = wfx(f.rate, dch as u16, 32, 32, true);
-    let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 500_000, 0, &w as *const _ as *const WAVEFORMATEX, None).ok()?;
+    let (client, dch) = shared(&dev, f.rate, dch, 500_000)?;
     client.SetEventHandle(event).ok()?;
     let frames = client.GetBufferSize().ok()?;
     let render = client.GetService::<IAudioRenderClient>().ok()?;
     let mix = client.GetMixFormat().ok().map(|m| { let r = (*m).nSamplesPerSec; CoTaskMemFree(Some(m as _)); r }).unwrap_or(f.rate);
     *status.lock().unwrap() = if output.1 { format!("Shared · {khz} (exclusive refused)") } else if mix != f.rate { format!("Shared · {khz} → {:.1} kHz", mix as f32 / 1000.0).replace(".0 kHz", " kHz") } else { format!("Shared · {khz}") };
     Some(Out { client, render, fmt: f, dch, sample: Sample::F32, frames, started: false, slot: true })
+}
+
+/// A shared-mode stream at `rate` with `ch` channels (Windows converts the rate and format); a device that refuses
+/// that many channels (a 16-channel virtual cable takes no stereo) is opened with its own count, the music on its
+/// first channels. Returns the client and the channel count it took.
+unsafe fn shared(dev: &IMMDevice, rate: u32, ch: usize, buf: i64) -> Option<(IAudioClient, usize)> {
+    let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    let own = dev.Activate::<IAudioClient>(CLSCTX_ALL, None).ok().and_then(|c| c.GetMixFormat().ok().map(|m| { let n = (*m).nChannels as usize; CoTaskMemFree(Some(m as _)); n }));
+    for n in [Some(ch), own.filter(|&n| n != ch && n > 0)].into_iter().flatten() {
+        let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else { return None };
+        let w = wfx(rate, n as u16, 32, 32, true);
+        if client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buf, 0, &w as *const _ as *const WAVEFORMATEX, None).is_ok() { return Some((client, n)); }
+    }
+    None
 }
 
 /// A 10-band peaking equalizer (RBJ biquads, one octave wide), state per channel; changing a band keeps the state.
@@ -642,6 +663,8 @@ unsafe fn output(sh: Arc<Shared>) {
     let _ = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task);
     let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { *sh.status.lock().unwrap() = "No audio".into(); return };
     *sh.devices.lock().unwrap() = list_devices(&en);
+    // which device "System default" is right now (Settings doesn't offer it to play along with itself)
+    if let Some(id) = device(&en, &None).ok().and_then(|d| d.GetId().ok()) { *sh.main_id.lock().unwrap() = id.to_string().unwrap_or_default(); CoTaskMemFree(Some(id.0 as _)); }
     let event = CreateEventW(None, false, false, None).unwrap_or_default();
     let wake = HANDLE(sh.wake as _);
     let mut out: Option<Out> = None;
@@ -658,6 +681,8 @@ unsafe fn output(sh: Arc<Shared>) {
     // finished with silence when nothing more can follow (the queue's end, a pause, a track that must play out)
     let mut pend: Vec<f32> = Vec::with_capacity(1 << 15);
     let mut again = false; // more can go into the packet right now: don't wait
+    // the devices playing along (Settings: "Also play on"), and what they get of each packet
+    let (mut mirrors, mut also_ver, mut mbuf): (Vec<Mirror>, u32, Vec<f32>) = (Vec::new(), u32::MAX, Vec::new());
     loop {
         let busy = out.as_ref().map_or(false, |o| o.started);
         let mut ret = u32::MAX;
@@ -666,7 +691,18 @@ unsafe fn output(sh: Arc<Shared>) {
         again = false;
         retry = false;
         let mut st = sh.st.lock().unwrap();
+        // the devices playing along: started and stopped as Settings says (never the main device itself)
+        if sh.also_ver.load(Relaxed) != also_ver || st.reopen {
+            also_ver = sh.also_ver.load(Relaxed);
+            let main = device(&en, &st.output.0).ok().and_then(|d| d.GetId().ok()).map(|p| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s });
+            *sh.main_id.lock().unwrap() = main.clone().unwrap_or_default();
+            let want: Vec<String> = sh.also.lock().unwrap().iter().filter(|id| Some(*id) != main.as_ref()).cloned().collect();
+            mirrors.retain(|m| { let keep = want.contains(&m.id); if !keep { m.stop(); } keep });
+            if log { crate::stall_log(format!("also: main {main:?}, want {want:?}")); }
+            for id in want { if !mirrors.iter().any(|m| m.id == id) { mirrors.push(Mirror::start(id)); } }
+        }
         if st.flush {
+            for m in &mirrors { m.flush(); }
             st.flush = false;
             if let Some(o) = &mut out { let _ = o.client.Stop(); let _ = o.client.Reset(); o.started = false; o.slot = true; }
             cur = None; gain = 0.0; eq.z = [[[0.0; 2]; 8]; 10]; pend.clear();
@@ -703,7 +739,7 @@ unsafe fn output(sh: Arc<Shared>) {
                         // the old stream lets go of the device first (exclusive mode: a second one is refused while it's held)
                         if let Some(o) = out.take() { let _ = o.client.Stop(); }
                         out = open_out(&en, &st.output, fmt, event, &sh.status);
-                        if log { eprintln!("device open {:?} -> {}", fmt, sh.status.lock().unwrap()); }
+                        if log { crate::stall_log(format!("device open {:?} -> {}", fmt, sh.status.lock().unwrap())); }
                         if out.is_none() { *sh.status.lock().unwrap() = "No output device".into(); retry = true; hold = true; break; }
                         eq.z = [[[0.0; 2]; 8]; 10];
                     }
@@ -724,7 +760,7 @@ unsafe fn output(sh: Arc<Shared>) {
         if out.as_ref().map_or(false, |o| o.client.GetCurrentPadding().is_err()) { out = None; pend.clear(); }
         if let (None, Some(c)) = (&out, &cur) {
             out = open_out(&en, &st.output, c.2, event, &sh.status);
-            if log { eprintln!("device reopen {:?} -> {}", c.2, sh.status.lock().unwrap()); }
+            if log { crate::stall_log(format!("device reopen {:?} -> {}", c.2, sh.status.lock().unwrap())); }
             if out.is_none() { retry = true; continue; }
         }
         let (Some(o), Some(c)) = (out.as_mut(), cur.as_mut()) else { continue };
@@ -757,6 +793,7 @@ unsafe fn output(sh: Arc<Shared>) {
         drop(st);
         sh.space.notify_one();
         if n > 0 {
+            mbuf.clear();
             if eq.on { eq.run(&mut scratch, sch); }
             let exact = !eq.on && gain == 1.0 && target == 1.0 && !c.5;
             let lsb = match o.sample { Sample::I16 => 1.0 / 32768.0, Sample::I24 | Sample::I32 => 1.0 / 8388608.0, Sample::F32 => 0.0 };
@@ -764,9 +801,10 @@ unsafe fn output(sh: Arc<Shared>) {
                 if gain != target { gain = if gain < target { (gain + step).min(target) } else { (gain - step).max(target) }; }
                 let fr = &scratch[i * sch..(i + 1) * sch];
                 for k in 0..dch {
-                    let mut x = fr[if sch == 1 { 0 } else { k }]; // mono plays on both sides
+                    let mut x = if sch == 1 { if k < 2 { fr[0] } else { 0.0 } } else { fr.get(k).copied().unwrap_or(0.0) }; // mono on both sides; channels the source lacks silent
+                    if !exact { x *= gain; }
+                    if !mirrors.is_empty() { mbuf.push(x); } // the devices playing along get it before dither
                     if !exact {
-                        x *= gain;
                         if lsb > 0.0 { // TPDF dither, one step of the output's depth
                             bytes_rng ^= bytes_rng << 13; bytes_rng ^= bytes_rng >> 7; bytes_rng ^= bytes_rng << 17;
                             let (a, b) = ((bytes_rng & 0xffff) as f32 / 65536.0, ((bytes_rng >> 16) & 0xffff) as f32 / 65536.0);
@@ -777,6 +815,7 @@ unsafe fn output(sh: Arc<Shared>) {
                 }
             }
             c.4 += n as u64;
+            for m in &mirrors { m.push(o.fmt.rate, dch, &mbuf); }
         }
         if excl && finish && !pend.is_empty() { pend.resize(frames * dch, 0.0); }
         let ready = pend.len() / dch;
@@ -786,6 +825,119 @@ unsafe fn output(sh: Arc<Shared>) {
         let queued = pad(o) as usize + pend.len() / dch;
         sh.frames.store(c.3 + c.4.saturating_sub(queued as u64), Relaxed);
     }
+}
+
+/// Another device playing what the main one plays (Settings: "Also play on"). The output thread hands it each
+/// packet (after volume and EQ) through a queue; its own thread plays them in shared mode at the track's rate
+/// (Windows converts to the device's), keeping about 60 ms queued. Its clock isn't the main device's: it reads the
+/// queue a hair faster or slower (by how far the queue is from 60 ms, at most 0.3%, cubic interpolation) so the two
+/// never drift apart, and plays silence while there's nothing (paused, between tracks).
+struct Mirror { id: String, q: Arc<(Mutex<MirrorQ>, isize)> }
+struct MirrorQ { buf: VecDeque<f32>, rate: u32, ch: usize, stop: bool, flush: bool }
+impl Mirror {
+    fn start(id: String) -> Mirror {
+        let event = unsafe { CreateEventW(None, false, false, None).map(|h| h.0 as isize).unwrap_or(0) };
+        let q = Arc::new((Mutex::new(MirrorQ { buf: VecDeque::new(), rate: 0, ch: 2, stop: false, flush: false }), event));
+        let (id2, q2) = (id.clone(), q.clone());
+        let _ = std::thread::Builder::new().name("also".into()).stack_size(1 << 20).spawn(move || unsafe { mirror_run(&id2, &q2) });
+        Mirror { id, q }
+    }
+    fn wake(&self) { unsafe { let _ = SetEvent(HANDLE(self.q.1 as _)); } }
+    fn stop(&self) { self.q.0.lock().unwrap().stop = true; self.wake(); }
+    fn flush(&self) { self.q.0.lock().unwrap().flush = true; }
+    /// A packet (interleaved, `ch` channels at `rate`); a new format starts the queue afresh.
+    fn push(&self, rate: u32, ch: usize, x: &[f32]) {
+        let mut q = self.q.0.lock().unwrap();
+        if q.rate != rate || q.ch != ch { q.buf.clear(); q.rate = rate; q.ch = ch; }
+        q.buf.extend(x.iter().copied());
+        let cap = rate as usize * ch; // a device that stopped taking (unplugged) holds a second at most
+        if q.buf.len() > cap { let d = q.buf.len() - cap; q.buf.drain(..d); }
+    }
+}
+impl Drop for Mirror { fn drop(&mut self) { self.stop(); } }
+
+unsafe fn mirror_run(id: &str, q: &(Mutex<MirrorQ>, isize)) {
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let mut task = 0u32;
+    let _ = AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task);
+    let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return };
+    let event = HANDLE(q.1 as _);
+    // the stream: client, render, buffer frames, (rate, channels it's fed), started, the device's channels
+    let mut out: Option<(IAudioClient, IAudioRenderClient, u32, (u32, usize), bool, usize)> = None;
+    let (mut pos, mut playing, mut tries) = (1.0f64, false, 0u32);
+    let log = std::env::var_os("RT_AUDIOLOG").is_some();
+    let (mut t_log, mut dry, mut wrote, mut got) = (std::time::Instant::now(), 0u32, 0usize, 0usize); // (testing: a line a second)
+    let mut frame = Vec::new();
+    loop {
+        let _ = windows::Win32::System::Threading::WaitForSingleObject(event, 20);
+        let mut qq = q.0.lock().unwrap();
+        if qq.stop { break; }
+        if qq.flush { qq.flush = false; qq.buf.clear(); playing = false; pos = 1.0; }
+        let (rate, ch) = (qq.rate, qq.ch.max(1));
+        if rate == 0 { continue; }
+        // (re)opened for the format sounding; a device that's gone is tried again now and then
+        if out.as_ref().map_or(true, |o| o.3 != (rate, ch)) {
+            drop(qq);
+            if let Some(o) = out.take() { let _ = o.0.Stop(); }
+            if tries > 0 { tries -= 1; continue; }
+            // (only by its id: never the default device instead, which `device` would fall back to)
+            let w16: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+            let open = || -> Option<(IAudioClient, IAudioRenderClient, u32, usize)> {
+                let dev = en.GetDevice(PCWSTR(w16.as_ptr())).ok()?;
+                let (client, och) = shared(&dev, rate, ch, 400_000)?;
+                client.SetEventHandle(event).ok()?;
+                Some((client.clone(), client.GetService::<IAudioRenderClient>().ok()?, client.GetBufferSize().ok()?, och))
+            };
+            let r = open();
+            if std::env::var_os("RT_AUDIOLOG").is_some() { crate::stall_log(format!("also {id}: open {rate} Hz {ch} ch -> {:?}", r.as_ref().map(|x| (x.2, x.3)))); }
+            match r { Some((c, r, f, och)) => { out = Some((c, r, f, (rate, ch), false, och)); playing = false; } None => { tries = 100; } }
+            continue;
+        }
+        let Some(o) = out.as_mut() else { continue };
+        let Ok(pad) = o.0.GetCurrentPadding() else { out = None; tries = 100; continue };
+        let space = o.2.saturating_sub(pad) as usize;
+        if space == 0 { continue; }
+        // how much is queued against the 60 ms it should hold: read a little faster when there's more, slower when less
+        let target = rate as f64 * 0.06;
+        let have = (qq.buf.len() / ch) as f64 - pos;
+        if !playing && have >= target { playing = true; if std::env::var_os("RT_AUDIOLOG").is_some() { crate::stall_log(format!("also: playing, {have:.0} frames queued, space {space}")); } }
+        let r = 1.0 + ((have - target) / target * 0.003).clamp(-0.003, 0.003);
+        frame.clear();
+        let mut made = 0;
+        if playing {
+            while made < space {
+                let i = pos.floor() as usize;
+                if (i + 3) * ch > qq.buf.len() { playing = false; dry += 1; break; } // ran dry: silence until it fills again
+                let t = (pos - i as f64) as f32;
+                for c in 0..o.5 {
+                    if c >= ch { frame.push(0.0); continue; } // channels the music hasn't: silent
+                    let s = |k: usize| qq.buf[(i + k - 1) * ch + c];
+                    let (a, b, cc, d) = (s(0), s(1), s(2), s(3));
+                    // cubic Hermite between b and cc
+                    frame.push(b + 0.5 * t * (cc - a + t * (2.0 * a - 5.0 * b + 4.0 * cc - d + t * (3.0 * (b - cc) + d - a))));
+                }
+                pos += r;
+                made += 1;
+            }
+            // the frames read are let go (one kept for the curve)
+            let used = (pos.floor() as usize).saturating_sub(1).min(qq.buf.len() / ch);
+            qq.buf.drain(..used * ch);
+            pos -= used as f64;
+        }
+        drop(qq);
+        wrote += space; got += made;
+        if log && t_log.elapsed().as_secs_f32() >= 1.0 {
+            crate::stall_log(format!("also: queue {:.0} ms, speed {:.5}, wrote {wrote} frames ({got} music), ran dry {dry}x, space now {space}", have / rate as f64 * 1000.0, r));
+            (t_log, dry, wrote, got) = (std::time::Instant::now(), 0, 0, 0);
+        }
+        frame.resize(space * o.5, 0.0); // the rest silence
+        let Ok(p) = o.1.GetBuffer(space as u32) else { out = None; tries = 100; continue };
+        std::ptr::copy_nonoverlapping(frame.as_ptr(), p as *mut f32, space * o.5);
+        if o.1.ReleaseBuffer(space as u32, 0).is_err() { out = None; tries = 100; continue; }
+        if !o.4 && o.0.Start().is_ok() { o.4 = true; }
+    }
+    if let Some(o) = out { let _ = o.0.Stop(); }
+    let _ = windows::Win32::Foundation::CloseHandle(event);
 }
 
 /// Writes the ready frames to the device (quantized to its format) and starts it. Ok(false): no room yet (kept for

@@ -9,6 +9,8 @@ const MENU_W: f32 = 230.0;
 const ITEM_H: f32 = 32.0;
 const BANDS: [&str; 10] = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
 const DROP_TEXT: f32 = 34.0; // a dropdown's names start here (the chosen one's check sits before them)
+/// Settings' pages (tabs across its window's top).
+pub(crate) const SET_PAGES: [&str; 6] = ["Library", "Playback", "Audio", "Appearance", "Sharing", "About"];
 const DROP_MAX: f32 = 380.0; // the widest a dropdown gets (longer names end in an ellipsis)
 
 /// An open dropdown: the control it opened from (Click::Sort, Click::Pick(k)), its choices (and what each stands for,
@@ -228,9 +230,30 @@ impl App {
         self.hit((x - 4.0, y - 8.0, 42.0, 34.0), Click::Toggle(id));
     }
 
-    /// The settings window's contents from y0 (DIPs): library folders and scanning, playback, output, appearance.
-    /// Returns where they end.
-    pub(crate) unsafe fn settings_body(&mut self, texts: &mut Vec<Text>, lx: f32, rx: f32, y0: f32) -> f32 {
+    /// Settings: the pages' tabs across the top and the page chosen under them, scrolled by `scroll` (DIPs). Returns
+    /// where the page ends.
+    pub(crate) unsafe fn settings_view(&mut self, texts: &mut Vec<Text>, page: usize, scroll: f32) -> f32 {
+        let w = self.w;
+        let bottom = self.settings_page(texts, page, 32.0, w - 32.0, 56.0 - scroll);
+        self.flush(texts);
+        // the tabs over the page (it scrolls under them); the page shown lit and underlined
+        self.rect(0.0, 0.0, w, 44.0, PAGE);
+        self.rect(24.0, 44.0, w - 24.0, 45.0, 0x262626);
+        let mut x = 24.0;
+        for (k, name) in SET_PAGES.iter().enumerate() {
+            let label = w16(&name.to_uppercase());
+            let tw = self.text_w(&label, F_TAB);
+            texts.push(Text { s: label, font: F_TAB, r: (x + 8.0, 0.0, x + tw + 24.0, 44.0), color: if k == page { T1 } else { T3 }, right: false, spacing: true });
+            if k == page { self.rect(x + 8.0, 42.0, x + 8.0 + tw, 44.0, T1); }
+            self.hit((x, 0.0, tw + 16.0, 44.0), Click::SetPage(k as u8));
+            x += tw + 22.0;
+        }
+        self.flush(texts);
+        bottom + scroll
+    }
+
+    /// One page of Settings from y0 (DIPs). Returns where it ends.
+    unsafe fn settings_page(&mut self, texts: &mut Vec<Text>, page: usize, lx: f32, rx: f32, y0: f32) -> f32 {
         let mut y = y0 - 14.0;
         let section = |texts: &mut Vec<Text>, y: &mut f32, name: &str| {
             *y += 22.0;
@@ -248,71 +271,113 @@ impl App {
                 42.0
             }
         };
-        section(texts, &mut y, "Music folders");
-        let scanning = self.scan_prog.is_some();
-        let folders = self.prefs.folders.clone();
-        for (i, f) in folders.iter().enumerate() {
-            let rw = self.text_w(&w16("Remove"), F_SMALL);
-            texts.push(Text { s: w16(f), font: F_BODY, r: (lx, y, rx - rw - 24.0, y + 32.0), color: T1, right: false, spacing: false });
-            if folders.len() > 1 && !scanning {
-                texts.push(Text { s: w16("Remove"), font: F_SMALL, r: (rx - rw - 2.0, y, rx + 2.0, y + 32.0), color: T2, right: true, spacing: false });
-                self.hit((rx - rw - 8.0, y + 4.0, rw + 12.0, 24.0), Click::RemoveFolder(i as u8));
+        match page {
+            0 => {
+                section(texts, &mut y, "Music folders");
+                let scanning = self.scan_prog.is_some();
+                let folders = self.prefs.folders.clone();
+                for (i, f) in folders.iter().enumerate() {
+                    let rw = self.text_w(&w16("Remove"), F_SMALL);
+                    texts.push(Text { s: w16(f), font: F_BODY, r: (lx, y, rx - rw - 24.0, y + 32.0), color: T1, right: false, spacing: false });
+                    if folders.len() > 1 && !scanning {
+                        texts.push(Text { s: w16("Remove"), font: F_SMALL, r: (rx - rw - 2.0, y, rx + 2.0, y + 32.0), color: T2, right: true, spacing: false });
+                        self.hit((rx - rw - 8.0, y + 4.0, rw + 12.0, 24.0), Click::RemoveFolder(i as u8));
+                    }
+                    y += 32.0;
+                }
+                if folders.is_empty() { texts.push(Text { s: w16("No music folders yet."), font: F_BODY, r: (lx, y, rx, y + 32.0), color: T3, right: false, spacing: false }); y += 32.0; }
+                y += 6.0;
+                let x = self.button(texts, lx, y, "Add folder…", if scanning { None } else { Some(Click::AddFolder) });
+                self.button(texts, x + 10.0, y, if scanning { "Scanning…" } else { "Rescan" }, if scanning { None } else { Some(Click::Rescan) });
+                y += 40.0;
+                // what the library holds, or how far a scan has come
+                let status = self.scan_status().unwrap_or_else(|| format!("{} albums · {} tracks · {:.1} GB", thousands(self.lib.n_albums as usize), thousands(self.lib.n_tracks as usize), self.lib.size as f64 / 1e9));
+                texts.push(Text { s: w16(&status), font: F_BODY, r: (lx, y, rx, y + 26.0), color: T2, right: false, spacing: false });
+                y += 26.0;
+                if !scanning && !self.scan_msg.is_empty() { let m = self.scan_msg.clone(); texts.push(Text { s: w16(&m), font: F_SMALL12, r: (lx, y, rx, y + 22.0), color: T3, right: false, spacing: false }); y += 22.0; }
             }
-            y += 32.0;
+            1 => {
+                section(texts, &mut y, "Playback");
+                label(texts, y, "Gapless playback", ""); self.toggle(rx - 34.0, y + 8.0, self.prefs.gapless, 0); y += 34.0;
+                label(texts, y, "ReplayGain", "");
+                self.pick(texts, rx, y, REPLAY[self.prefs.replay], 0); y += 34.0;
+            }
+            2 => {
+                section(texts, &mut y, "Audio output");
+                let status = self.au.sh.status.lock().unwrap().clone();
+                let hh = label(texts, y, "Device", &status);
+                let name = self.device_name();
+                self.pick(texts, rx, y + (hh - 34.0) / 2.0, &name, 1); y += hh;
+                let hh = label(texts, y, "Exclusive mode", "Bit-perfect to the DAC; other apps go silent");
+                self.toggle(rx - 34.0, y + hh / 2.0 - 9.0, self.prefs.exclusive, 2); y += hh;
+                // more devices playing the same music (each its own stream, kept in time with the main one)
+                section(texts, &mut y, "Also play on");
+                texts.push(Text { s: w16("The same music at the same time as the main device"), font: F_SMALL12, r: (lx, y - 4.0, rx, y + 14.0), color: T3, right: false, spacing: false });
+                y += 18.0;
+                let devs = self.au.sh.devices.lock().unwrap().clone();
+                let main = Some(self.au.sh.main_id.lock().unwrap().clone()).filter(|m| !m.is_empty()).or_else(|| self.prefs.device.clone());
+                let mut any = false;
+                for (i, (id, name)) in devs.iter().enumerate() {
+                    if main.as_ref() == Some(id) { continue; }
+                    any = true;
+                    let on = self.prefs.also.contains(id);
+                    self.radio(lx, y + 8.0, on);
+                    texts.push(Text { s: w16(name), font: F_BODY, r: (lx + 30.0, y, rx, y + 34.0), color: if on { T1 } else { T2 }, right: false, spacing: false });
+                    self.hit((lx - 6.0, y, rx - lx + 12.0, 34.0), Click::Also(i as u8));
+                    y += 34.0;
+                }
+                if !any { texts.push(Text { s: w16("No other output devices."), font: F_BODY, r: (lx, y, rx, y + 34.0), color: T3, right: false, spacing: false }); y += 34.0; }
+            }
+            3 => {
+                section(texts, &mut y, "Appearance");
+                label(texts, y, "Background", "");
+                self.pick(texts, rx, y, BACKGROUNDS[self.prefs.bg as usize % 3], 2); y += 34.0;
+                if self.prefs.bg == 2 {
+                    let name = std::path::Path::new(&self.prefs.bg_path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let bw = self.text_w(&w16("Choose picture…"), F_BODY) + 24.0;
+                    texts.push(Text { s: w16(&name), font: F_BODY, r: (lx, y + 2.0, rx - bw - 16.0, y + 32.0), color: T2, right: false, spacing: false });
+                    self.button(texts, rx - bw, y + 2.0, "Choose picture…", Some(Click::ChooseBg));
+                    y += 40.0;
+                }
+            }
+            4 => {
+                section(texts, &mut y, "Sharing");
+                let hh = label(texts, y, "Show what's playing in Discord", "Covers are found through Apple's iTunes search");
+                self.toggle(rx - 34.0, y + hh / 2.0 - 9.0, self.prefs.discord, 3); y += hh;
+                // songs dragged into these apps go as small copies (share.rs)
+                y += 6.0;
+                texts.push(Text { s: w16("Small copies for these apps"), font: F_BODY, r: (lx, y + 2.0, rx, y + 22.0), color: T1, right: false, spacing: false });
+                texts.push(Text { s: w16("Songs dragged into them go as Opus under 10 MB; anywhere else gets the original file"), font: F_SMALL12, r: (lx, y + 21.0, rx, y + 38.0), color: T3, right: false, spacing: false });
+                y += 46.0;
+                let apps = self.prefs.share.clone();
+                let rw = self.text_w(&w16("Remove"), F_SMALL);
+                for (i, a) in apps.iter().enumerate() {
+                    texts.push(Text { s: w16(&a.name), font: F_BODY, r: (lx, y, rx - 34.0 - rw - 30.0, y + 32.0), color: if a.on { T1 } else { T2 }, right: false, spacing: false });
+                    texts.push(Text { s: w16("Remove"), font: F_SMALL, r: (rx - 34.0 - 18.0 - rw, y, rx - 34.0 - 18.0, y + 32.0), color: T2, right: true, spacing: false });
+                    self.hit((rx - 34.0 - 24.0 - rw, y + 4.0, rw + 12.0, 24.0), Click::RemoveShare(i as u8));
+                    self.toggle(rx - 34.0, y + 7.0, a.on, 16 + i.min(200) as u8);
+                    y += 32.0;
+                }
+                if apps.is_empty() { texts.push(Text { s: w16("No apps: every drag gives the original files."), font: F_BODY, r: (lx, y, rx, y + 32.0), color: T3, right: false, spacing: false }); y += 32.0; }
+                y += 6.0;
+                self.button(texts, lx, y, "Add app…", Some(Click::Pick(3)));
+                y += 40.0;
+            }
+            _ => {
+                section(texts, &mut y, "About");
+                texts.push(Text { s: w16(concat!("Grovr ", env!("CARGO_PKG_VERSION"))), font: F_BODY, r: (lx, y, rx, y + 26.0), color: T1, right: false, spacing: false });
+                texts.push(Text { s: w16("A music player for Windows, drawn on the CPU"), font: F_SMALL12, r: (lx, y + 24.0, rx, y + 42.0), color: T3, right: false, spacing: false });
+                texts.push(Text { s: w16("github.com/ezicirakoYT/grovr"), font: F_SMALL12, r: (lx, y + 42.0, rx, y + 60.0), color: T3, right: false, spacing: false });
+                y += 64.0;
+            }
         }
-        if folders.is_empty() { texts.push(Text { s: w16("No music folders yet."), font: F_BODY, r: (lx, y, rx, y + 32.0), color: T3, right: false, spacing: false }); y += 32.0; }
-        y += 6.0;
-        let x = self.button(texts, lx, y, "Add folder…", if scanning { None } else { Some(Click::AddFolder) });
-        self.button(texts, x + 10.0, y, if scanning { "Scanning…" } else { "Rescan" }, if scanning { None } else { Some(Click::Rescan) });
-        y += 40.0;
-        // what the library holds, or how far a scan has come
-        let status = self.scan_status().unwrap_or_else(|| format!("{} albums · {} tracks · {:.1} GB", thousands(self.lib.n_albums as usize), thousands(self.lib.n_tracks as usize), self.lib.size as f64 / 1e9));
-        texts.push(Text { s: w16(&status), font: F_BODY, r: (lx, y, rx, y + 26.0), color: T2, right: false, spacing: false });
-        y += 26.0;
-        if !scanning && !self.scan_msg.is_empty() { let m = self.scan_msg.clone(); texts.push(Text { s: w16(&m), font: F_SMALL12, r: (lx, y, rx, y + 22.0), color: T3, right: false, spacing: false }); y += 22.0; }
-        section(texts, &mut y, "Playback");
-        label(texts, y, "Gapless playback", ""); self.toggle(rx - 34.0, y + 8.0, self.prefs.gapless, 0); y += 34.0;
-        label(texts, y, "ReplayGain", "");
-        self.pick(texts, rx, y, REPLAY[self.prefs.replay], 0); y += 34.0;
-        section(texts, &mut y, "Audio output");
-        let status = self.au.sh.status.lock().unwrap().clone();
-        let hh = label(texts, y, "Device", &status);
-        let name = self.device_name();
-        self.pick(texts, rx, y + (hh - 34.0) / 2.0, &name, 1); y += hh;
-        let hh = label(texts, y, "Exclusive mode", "Bit-perfect to the DAC; other apps go silent");
-        self.toggle(rx - 34.0, y + hh / 2.0 - 9.0, self.prefs.exclusive, 2); y += hh;
-        section(texts, &mut y, "Appearance");
-        label(texts, y, "Background", "");
-        self.pick(texts, rx, y, BACKGROUNDS[self.prefs.bg as usize % 3], 2); y += 34.0;
-        if self.prefs.bg == 2 {
-            let name = std::path::Path::new(&self.prefs.bg_path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let bw = self.text_w(&w16("Choose picture…"), F_BODY) + 24.0;
-            texts.push(Text { s: w16(&name), font: F_BODY, r: (lx, y + 2.0, rx - bw - 16.0, y + 32.0), color: T2, right: false, spacing: false });
-            self.button(texts, rx - bw, y + 2.0, "Choose picture…", Some(Click::ChooseBg));
-            y += 40.0;
-        }
-        section(texts, &mut y, "Sharing");
-        let hh = label(texts, y, "Show what's playing in Discord", "Covers are found through Apple's iTunes search");
-        self.toggle(rx - 34.0, y + hh / 2.0 - 9.0, self.prefs.discord, 3); y += hh;
-        // songs dragged into these apps go as small copies (share.rs)
-        y += 6.0;
-        texts.push(Text { s: w16("Small copies for these apps"), font: F_BODY, r: (lx, y + 2.0, rx, y + 22.0), color: T1, right: false, spacing: false });
-        texts.push(Text { s: w16("Songs dragged into them go as Opus under 10 MB; anywhere else gets the original file"), font: F_SMALL12, r: (lx, y + 21.0, rx, y + 38.0), color: T3, right: false, spacing: false });
-        y += 46.0;
-        let apps = self.prefs.share.clone();
-        let rw = self.text_w(&w16("Remove"), F_SMALL);
-        for (i, a) in apps.iter().enumerate() {
-            texts.push(Text { s: w16(&a.name), font: F_BODY, r: (lx, y, rx - 34.0 - rw - 30.0, y + 32.0), color: if a.on { T1 } else { T2 }, right: false, spacing: false });
-            texts.push(Text { s: w16("Remove"), font: F_SMALL, r: (rx - 34.0 - 18.0 - rw, y, rx - 34.0 - 18.0, y + 32.0), color: T2, right: true, spacing: false });
-            self.hit((rx - 34.0 - 24.0 - rw, y + 4.0, rw + 12.0, 24.0), Click::RemoveShare(i as u8));
-            self.toggle(rx - 34.0, y + 7.0, a.on, 16 + i.min(200) as u8);
-            y += 32.0;
-        }
-        if apps.is_empty() { texts.push(Text { s: w16("No apps: every drag gives the original files."), font: F_BODY, r: (lx, y, rx, y + 32.0), color: T3, right: false, spacing: false }); y += 32.0; }
-        y += 6.0;
-        self.button(texts, lx, y, "Add app…", Some(Click::Pick(3)));
-        y += 40.0;
         y
+    }
+    /// A choice that's on or off among others: a ring, with a dot in it when on.
+    unsafe fn radio(&mut self, x: f32, y: f32, on: bool) {
+        self.rrect(x, y, x + 18.0, y + 18.0, 9.0, if on { T1 } else { 0x5a5a5a }, 255);
+        self.rrect(x + 1.5, y + 1.5, x + 16.5, y + 16.5, 7.5, PAGE, 255);
+        if on { self.rrect(x + 5.0, y + 5.0, x + 13.0, y + 13.0, 4.0, T1, 255); }
     }
     /// How far a running scan has come (None: no scan running).
     pub(crate) fn scan_status(&self) -> Option<String> {
