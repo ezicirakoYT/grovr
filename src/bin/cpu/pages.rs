@@ -8,7 +8,9 @@ use library::List;
 const ROW_LIST: f32 = 34.0; // the artist list
 const ROW_TRK: f32 = 32.0; // the Tracks table
 const HERO_H: f32 = 168.0;
-const HERO_ART_W: f32 = 2400.0; // the header art's width (DIPs): built once per scale, wider than any page shows
+const HERO_ART_W: f32 = 2400.0; // the header art's width (DIPs), wider than almost any page shows
+/// The header art, baked (examples/bake_art.rs): HERO_ART_W x HERO_H DIPs at 2 px per DIP, already faded at the bottom.
+const HERO: &[u8] = include_bytes!("../../../assets/hero.png");
 const HERO_FADE: f32 = 0.78; // where it starts fading into the page (a share of its height) // the artist header band
 const HERO_PIC: f32 = 112.0; // the artist's picture in it, and how far down
 const HERO_PIC_Y: f32 = 26.0;
@@ -597,107 +599,18 @@ impl App {
 
     /// The artist header's art, the same behind every artist: dark crystal shards, lit from the upper right, their
     /// lit edges catching a copper (or, facing away, a cool blue) light; quieter toward the left where the name sits,
-    /// fading into the page at the bottom. Built once per scale (and only rebuilt for a page wider than it): about a
-    /// hundred and fifty filled triangles and their edges, nothing per pixel but the fade of its last rows.
+    /// fading into the page at the bottom. Baked (examples/bake_art.rs) and scaled once per scale; a page wider than
+    /// it continues its left end mirrored.
     unsafe fn ensure_hero(&mut self, w: u32, h: u32) {
         if w == 0 || h == 0 { return; } // a window too narrow for the page has no band
         if let Some(x) = &self.hero { if x.w == w && x.h == h { return; } } // any artist: the art is the same
-        let Some(mut img) = ts::Pixmap::new(w.max(1), h.max(1)) else { return };
-        let s = self.s;
-        let (wd, hd) = (w as f32 / s, h as f32 / s);
-        shards(&mut img, wd, hd, s);
-        // the fade into the page: the last rows only (premultiplied, so every channel)
-        let f0 = (h as f32 * HERO_FADE) as usize;
-        for (y, row) in img.data_mut().chunks_exact_mut((w * 4) as usize).enumerate().skip(f0) {
-            let m = (1.0 - (y - f0) as f32 / (h as usize - f0).max(1) as f32).max(0.0);
-            let lut: [u8; 256] = std::array::from_fn(|v| (v as f32 * m).round() as u8);
-            for ch in row.iter_mut() { *ch = lut[*ch as usize]; }
-        }
+        let bw = ((HERO_ART_W * self.s).round() as u32).min(w);
+        let Some(art) = decode_at(&self.wic, HERO, bw, h) else { return };
+        let img = if bw == w { art } else {
+            let px: Vec<u8> = art.data().chunks_exact((bw * 4) as usize).flat_map(|row| mirror_out(row, w as usize, 4, true)).collect();
+            let Some(img) = ts::Pixmap::from_vec(px, ts::IntSize::from_wh(w, h).unwrap()) else { return };
+            img
+        };
         self.hero = Some(Hero { w, h, img });
     }
-}
-
-/// The shards: a Delaunay mesh of scattered points (denser toward the right, where the light falls), each triangle a
-/// facet tilted at random and lit by one light from the upper right; the brighter facets' edges drawn in the light's
-/// colour with a soft halo. `wd` × `hd` DIPs at scale `s`; the composition sits at the right end (as a page of about
-/// 1330 DIPs shows it), so a wider page shows more of its quiet left. Colours are given blue-first: the canvas is BGRA.
-fn shards(img: &mut ts::Pixmap, wd: f32, hd: f32, s: f32) {
-    let mut seed = std::env::var("RT_SHARDSEED").ok().and_then(|v| v.parse().ok()).unwrap_or(3u32); // testing: RT_SHARDSEED picks another scatter
-    let mut rnd = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 };
-    let n_base = (46.0 * wd / 1328.0).round() as usize;
-    let mut pts: Vec<(f32, f32)> = (0..n_base).map(|_| (rnd() * (wd + 200.0) - 100.0, rnd() * (hd + 200.0) - 100.0)).collect();
-    let focus = wd - 1328.0 * 0.3;
-    pts.extend((0..30).map(|_| (focus + (rnd() - 0.5) * 500.0, rnd() * (hd + 60.0) - 30.0)));
-    let light = { let v = [0.55f32, -0.55, 0.62]; let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(); [v[0] / n, v[1] / n, v[2] / n] };
-    let bgr = |r: f32, g: f32, b: f32, a: f32| ts::Color::from_rgba(b.clamp(0.0, 1.0), g.clamp(0.0, 1.0), r.clamp(0.0, 1.0), a.clamp(0.0, 1.0)).unwrap_or(ts::Color::BLACK);
-    img.fill(bgr(14.0 / 255.0, 15.0 / 255.0, 18.0 / 255.0, 1.0));
-    let mut pm = img.as_mut();
-    let mut edges: Vec<(ts::Path, [f32; 3], f32)> = Vec::new();
-    for t in delaunay(&pts) {
-        let p = [pts[t[0]], pts[t[1]], pts[t[2]]];
-        let (nx, ny) = (rnd() * 1.8 - 0.9, rnd() * 1.8 - 0.9);
-        let nl_ = (nx * nx + ny * ny + 1.0).sqrt();
-        let lit = ((nx * light[0] + ny * light[1] + light[2]) / nl_).max(0.0).powi(4);
-        let cx = (p[0].0 + p[1].0 + p[2].0) / 3.0;
-        let u = 1.0 - (wd - cx) / 1328.0; // where it is in the composition
-        let k = 0.5 + 0.5 * ((u - 0.15) / 0.5).clamp(0.0, 1.0);
-        let tint = if nx < 0.0 { [110.0f32, 170.0, 255.0] } else { [255.0f32, 170.0, 90.0] }; // cool facing away, copper toward
-        let v = 15.0 + 70.0 * lit * k + 10.0 * k;
-        let c = [v + tint[0] * 0.10 * lit * k, v + tint[1] * 0.10 * lit * k, v * 1.06 + tint[2] * 0.10 * lit * k];
-        let mut pb = ts::PathBuilder::new();
-        pb.move_to(p[0].0 * s, p[0].1 * s); pb.line_to(p[1].0 * s, p[1].1 * s); pb.line_to(p[2].0 * s, p[2].1 * s); pb.close();
-        let Some(path) = pb.finish() else { continue };
-        let mut paint = ts::Paint::default();
-        paint.set_color(bgr(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, 1.0)); paint.anti_alias = true;
-        pm.fill_path(&path, &paint, ts::FillRule::Winding, ts::Transform::identity(), None);
-        // a hairline of the same colour closes the seam anti-aliasing leaves between neighbours
-        pm.stroke_path(&path, &paint, &ts::Stroke { width: 0.8, ..Default::default() }, ts::Transform::identity(), None);
-        if lit > 0.2 { edges.push((path, tint, 0.95 * (lit * 1.6).min(1.0) * k)); }
-    }
-    // the lit edges over every facet: a soft halo, then the line
-    for (path, tint, a) in &edges {
-        for (wd_, al) in [(7.0f32, 0.10f32), (3.5, 0.22), (1.0, 1.0)] {
-            let mut paint = ts::Paint::default();
-            paint.set_color(bgr(tint[0] / 255.0, tint[1] / 255.0, tint[2] / 255.0, a * al)); paint.anti_alias = true;
-            pm.stroke_path(path, &paint, &ts::Stroke { width: wd_ * s, line_join: ts::LineJoin::Round, ..Default::default() }, ts::Transform::identity(), None);
-        }
-    }
-}
-
-/// The Delaunay triangulation of a few hundred points at most (Bowyer–Watson): triangles as point indices.
-fn delaunay(pts: &[(f32, f32)]) -> Vec<[usize; 3]> {
-    let n = pts.len();
-    if n < 3 { return Vec::new(); }
-    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for &(x, y) in pts { x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y); }
-    let (d, mx, my) = ((x1 - x0).max(y1 - y0) * 20.0, (x0 + x1) / 2.0, (y0 + y1) / 2.0);
-    let mut p: Vec<(f64, f64)> = pts.iter().map(|&(x, y)| (x as f64, y as f64)).collect();
-    p.extend([((mx - d) as f64, (my - d) as f64), (mx as f64, (my + d) as f64), ((mx + d) as f64, (my - d) as f64)]);
-    let inside = |t: &[usize; 3], x: f64, y: f64| {
-        let (a, b, c) = (p[t[0]], p[t[1]], p[t[2]]);
-        let dd = 2.0 * (a.0 * (b.1 - c.1) + b.0 * (c.1 - a.1) + c.0 * (a.1 - b.1));
-        if dd.abs() < 1e-12 { return false; }
-        let (a2, b2, c2) = (a.0 * a.0 + a.1 * a.1, b.0 * b.0 + b.1 * b.1, c.0 * c.0 + c.1 * c.1);
-        let ux = (a2 * (b.1 - c.1) + b2 * (c.1 - a.1) + c2 * (a.1 - b.1)) / dd;
-        let uy = (a2 * (c.0 - b.0) + b2 * (a.0 - c.0) + c2 * (b.0 - a.0)) / dd;
-        (x - ux).powi(2) + (y - uy).powi(2) < (a.0 - ux).powi(2) + (a.1 - uy).powi(2)
-    };
-    let mut tris: Vec<[usize; 3]> = vec![[n, n + 1, n + 2]];
-    for i in 0..n {
-        let (x, y) = p[i];
-        let bad: Vec<usize> = (0..tris.len()).filter(|&k| inside(&tris[k], x, y)).collect();
-        let has = |t: &[usize; 3], a: usize, b: usize| (0..3).any(|j| (t[j] == a && t[(j + 1) % 3] == b) || (t[j] == b && t[(j + 1) % 3] == a));
-        let mut ring: Vec<(usize, usize)> = Vec::new();
-        for &k in &bad {
-            let t = tris[k];
-            for j in 0..3 {
-                let (a, b) = (t[j], t[(j + 1) % 3]);
-                if !bad.iter().any(|&o| o != k && has(&tris[o], a, b)) { ring.push((a, b)); }
-            }
-        }
-        for &k in bad.iter().rev() { tris.swap_remove(k); }
-        tris.extend(ring.into_iter().map(|(a, b)| [a, b, i]));
-    }
-    tris.retain(|t| t.iter().all(|&v| v < n));
-    tris
 }

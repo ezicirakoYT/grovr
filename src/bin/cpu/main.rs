@@ -404,39 +404,22 @@ fn shadow(pm: &mut ts::PixmapMut, from_y: f32, to_y: f32, x0: f32, x1: f32) {
 /// The background repeats this often down a list (DIPs, 9 cells): it is anchored to the content and scrolls with it,
 /// so it has to tile seamlessly for a list of any length.
 const FACET_PERIOD: f32 = 1350.0;
-/// The faceted background as grey-grouped triangles, `width` DIPs wide and one period tall, tiling vertically: the
-/// lattice's last row is its first row moved down one period. Lit faintly from the right (a band, not a corner glow,
-/// since it scrolls with the page).
-fn facet_paths(width: f32) -> Vec<(u32, ts::Path)> {
-    const CELL: f32 = 150.0;
-    let rows = (FACET_PERIOD / CELL) as usize;
-    let cols = (width / CELL) as usize + 3;
-    let mut seed: u32 = 7;
-    let mut rnd = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 };
-    let mut p = vec![vec![(0.0f32, 0.0f32); cols]; rows + 1];
-    for y in 0..rows {
-        for x in 0..cols { p[y][x] = (x as f32 * CELL - CELL + (rnd() - 0.5) * 0.76 * CELL, y as f32 * CELL + (rnd() - 0.5) * 0.76 * CELL); }
+/// The faceted background, baked (examples/bake_art.rs): grey, one period tall and FACET_W DIPs wide, 1 px per DIP.
+const FACETS: &[u8] = include_bytes!("../../../assets/facets.png");
+const FACET_W: f32 = 2600.0;
+/// `row` widened to `w` by reflecting it at its right end (then its left, and so on): a canvas wider than the baked
+/// art continues it without a seam.
+fn mirror_out(row: &[u8], w: usize, bpp: usize, at_left: bool) -> Vec<u8> {
+    let n = row.len() / bpp;
+    if n == 0 || n >= w { return row.to_vec(); }
+    let mut out = Vec::with_capacity(w * bpp);
+    for i in 0..w {
+        let (k, r) = (i / n, i % n);
+        let mut x = if k % 2 == 0 { r } else { n - 1 - r };
+        if at_left { x = n - 1 - x; }
+        out.extend_from_slice(&row[x * bpp..x * bpp + bpp]);
     }
-    p[rows] = p[0].iter().map(|&(x, y)| (x, y + FACET_PERIOD)).collect();
-    let l = { let v = [0.55f32, -0.62, 0.56]; let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(); [v[0] / n, v[1] / n, v[2] / n] };
-    let mut groups: std::collections::BTreeMap<u32, ts::PathBuilder> = Default::default();
-    for y in 0..rows {
-        for x in 0..cols - 1 {
-            let (a, b, c, e) = (p[y][x], p[y][x + 1], p[y + 1][x], p[y + 1][x + 1]);
-            let tris = if (x + y) % 2 == 1 { [[a, b, e], [a, e, c]] } else { [[a, b, c], [b, e, c]] };
-            for t in tris {
-                let (nx, ny) = (rnd() - 0.5, rnd() - 0.5);
-                let m = (nx * nx + ny * ny + 1.0).sqrt();
-                let lam = ((nx * l[0] + ny * l[1] + l[2]) / m).max(0.0);
-                let cx = (t[0].0 + t[1].0 + t[2].0) / 3.0 / 1920.0;
-                let glow = (1.0 - (cx - 0.82).abs() / 1.05).max(0.0) * 0.8;
-                let v = (14.0 + 13.0 * lam * (0.45 + 0.75 * glow) + 4.0 * glow).round() as u32;
-                let pb = groups.entry(v).or_default();
-                pb.move_to(t[0].0, t[0].1); pb.line_to(t[1].0, t[1].1); pb.line_to(t[2].0, t[2].1); pb.close();
-            }
-        }
-    }
-    groups.into_iter().filter_map(|(v, pb)| pb.finish().map(|p| (v * 0x010101, p))).collect()
+    if at_left { let mut o = Vec::with_capacity(out.len()); for px in out.chunks_exact(bpp).rev() { o.extend_from_slice(px); } o } else { out }
 }
 
 /// The app's mark at the top left: its icon (a groove cut in smoked glass), the hand-drawn small sizes; the one at or
@@ -735,8 +718,6 @@ struct App {
     sprite_gen: u32,
     gamma: Gamma,
     fonts: Vec<Fmt>,
-    facets: Vec<(u32, ts::Path)>,
-    facets_w: f32, // how wide (DIPs) the facets were generated
     mark: Option<ts::Pixmap>, // the top-left mark at this scale (decoded once)
     lib: Library,
     // images
@@ -890,7 +871,7 @@ impl App {
         let bench = std::env::var("RT_BENCH").is_ok(); // the bench draws the mockup's state: playing, 0:45 in
         let env = |k: &str| std::env::var(k).ok();
         let mut app = App {
-            ic: icons::icons(), hwnd, s, w: pw as f32 / s, h: ph as f32 / s, dw, wic, canvas, scratch, sprites: HashMap::new(), sprite_gen: 0, gamma, fonts, facets: Vec::new(), facets_w: 0.0, mark: None,
+            ic: icons::icons(), hwnd, s, w: pw as f32 / s, h: ph as f32 / s, dw, wic, canvas, scratch, sprites: HashMap::new(), sprite_gen: 0, gamma, fonts, mark: None,
             lib, tiles: HashMap::new(), thumbs: HashMap::new(), frame: 0, prefetch: Vec::new(), prefetch_px: 0, playing_px: None, art_job: Default::default(), art_req: (u64::MAX, 0), panel_bg: None, hero: None, bg_grey: None, strip: None, warm: None, text_pool: None, widths: RefCell::default(), caps: RefCell::default(), pool: None, small: HashMap::new(), icon_sprites: RefCell::default(), shape_sprites: RefCell::default(), strip_pad: 0, text_clip: None, text_clip_x: None, marquee: (u64::MAX, Instant::now()), under: Vec::new(), drawn: None,
             tab: env("RT_TAB").and_then(|v| v.parse().ok()).unwrap_or(0), sort: 0, open: env("RT_OPEN").and_then(|v| v.parse().ok()).or(if bench { Some(alb) } else { None }), reveal: true, show_panel: false, tile_hold: None,
             art_sel: env("RT_ARTSEL").and_then(|v| v.parse().ok()), gen_sel: env("RT_GENRE").and_then(|v| v.parse().ok()), art_alb: env("RT_ARTALB").and_then(|v| v.parse().ok()), folder: env("RT_FOLDER").and_then(|v| v.parse().ok()).unwrap_or(0), list_reveal: true, pos: [0; 4], target: [0; 4], anim_t: Instant::now(), scrollers: Vec::new(), goto: None, goto_row: None,
@@ -1233,23 +1214,19 @@ impl App {
         self.panel_bg = Some(PanelBg { album, w, h: full, img, avg });
     }
 
-    /// The library background as a half-resolution grey image (one byte per pixel), built once per screen size and
-    /// scale. The faceted pattern never changes, so each frame just expands it instead of re-drawing ~560 triangles.
+    /// The library background as a half-resolution grey image (one byte per pixel), scaled from the baked one once
+    /// per screen size and scale; each frame just expands it.
     unsafe fn ensure_bg_cache(&mut self) {
         let need_w = self.canvas.w.max(GetSystemMetrics(SM_CXVIRTUALSCREEN) as u32);
         if let Some((w2, _, sc, _)) = &self.bg_grey { if *sc == self.s && w2 * 2 >= need_w { return; } }
-        let wdip = need_w as f32 / self.s;
-        if self.facets_w < wdip { self.facets = facet_paths(wdip.max(2600.0)); self.facets_w = wdip.max(2600.0); }
         let w2 = need_w.div_ceil(2);
         let h2 = (self.period_px() / 2) as u32;
-        let mut pm = ts::Pixmap::new(w2, h2).unwrap();
-        pm.fill(col(PAGE));
-        // one period, drawn three times (shifted a period up and down) so the triangles crossing its edges wrap around
-        for k in [-1.0f32, 0.0, 1.0] {
-            let ft = ts::Transform::from_scale(self.s / 2.0, self.s / 2.0).post_translate(0.0, k * h2 as f32);
-            for (g, path) in &self.facets { pm.fill_path(path, &paint(*g, false), ts::FillRule::Winding, ft, None); }
-        }
-        let grey: Vec<u8> = pm.data().chunks_exact(4).map(|p| p[0]).collect();
+        let bw = ((FACET_W * self.s / 2.0).round() as u32).max(1);
+        let grey: Vec<u8> = match decode_at(&self.wic, FACETS, bw, h2) {
+            Some(pm) => pm.data().chunks_exact(4).map(|p| p[0]).collect::<Vec<u8>>().chunks_exact(bw as usize)
+                .flat_map(|row| mirror_out(row, w2 as usize, 1, false).into_iter().take(w2 as usize)).collect(),
+            None => vec![(PAGE & 255) as u8; (w2 * h2) as usize],
+        };
         self.bg_grey = Some((w2, h2, self.s, grey));
     }
 
