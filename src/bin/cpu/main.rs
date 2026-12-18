@@ -439,27 +439,11 @@ fn facet_paths(width: f32) -> Vec<(u32, ts::Path)> {
     groups.into_iter().filter_map(|(v, pb)| pb.finish().map(|p| (v * 0x010101, p))).collect()
 }
 
-/// The app's mark for the top-left button (the same as the exe's icon): a dark record, a soft-white arc three quarters
-/// round from the top, a centre dot. Filled shapes, drawn in that order.
-fn icon_paths(cx: f32, k: f32) -> Vec<(u32, ts::Path)> {
-    let cy = TY;
-    let mut v = Vec::new();
-    if let Some(p) = ts::PathBuilder::from_circle(cx, cy, 9.0 * k) { v.push((0x161616, p)); }
-    // the arc as a ring segment from -90° clockwise to 180°, with round ends
-    let (ro, ri) = (7.3f32 * k, 5.5f32 * k);
-    let steps = 40;
-    let ang = |k: usize| (-90.0f32 + 270.0 * k as f32 / steps as f32).to_radians();
-    let mut pb = ts::PathBuilder::new();
-    pb.move_to(cx + ro * ang(0).cos(), cy + ro * ang(0).sin());
-    for k in 1..=steps { pb.line_to(cx + ro * ang(k).cos(), cy + ro * ang(k).sin()); }
-    for k in (0..=steps).rev() { pb.line_to(cx + ri * ang(k).cos(), cy + ri * ang(k).sin()); }
-    pb.close();
-    if let Some(p) = pb.finish() { v.push((0xd8d8d8, p)); }
-    let rm = (ro + ri) / 2.0;
-    for k in [0, steps] { if let Some(p) = ts::PathBuilder::from_circle(cx + rm * ang(k).cos(), cy + rm * ang(k).sin(), (ro - ri) / 2.0) { v.push((0xd8d8d8, p)); } }
-    if let Some(p) = ts::PathBuilder::from_circle(cx, cy, 1.6 * k) { v.push((0xd8d8d8, p)); }
-    v
-}
+/// The app's mark at the top left: its icon (a groove cut in smoked glass), the hand-drawn small sizes; the one at or
+/// above the size needed is scaled to it.
+const MARK: [(u32, &[u8]); 4] = [(24, include_bytes!("../../../assets/mark_24.png")), (32, include_bytes!("../../../assets/mark_32.png")),
+    (48, include_bytes!("../../../assets/mark_48.png")), (256, include_bytes!("../../../assets/app_256.png"))];
+pub(crate) const MARK_DIP: f32 = 24.0;
 
 fn cpu_time() -> u64 {
     unsafe {
@@ -753,7 +737,7 @@ struct App {
     fonts: Vec<Fmt>,
     facets: Vec<(u32, ts::Path)>,
     facets_w: f32, // how wide (DIPs) the facets were generated
-    icon: Vec<(u32, ts::Path)>,
+    mark: Option<ts::Pixmap>, // the top-left mark at this scale (decoded once)
     lib: Library,
     // images
     tiles: HashMap<u64, Cover>,  // grid covers at tile size (album id)
@@ -906,7 +890,7 @@ impl App {
         let bench = std::env::var("RT_BENCH").is_ok(); // the bench draws the mockup's state: playing, 0:45 in
         let env = |k: &str| std::env::var(k).ok();
         let mut app = App {
-            ic: icons::icons(), hwnd, s, w: pw as f32 / s, h: ph as f32 / s, dw, wic, canvas, scratch, sprites: HashMap::new(), sprite_gen: 0, gamma, fonts, facets: Vec::new(), facets_w: 0.0, icon: Vec::new(),
+            ic: icons::icons(), hwnd, s, w: pw as f32 / s, h: ph as f32 / s, dw, wic, canvas, scratch, sprites: HashMap::new(), sprite_gen: 0, gamma, fonts, facets: Vec::new(), facets_w: 0.0, mark: None,
             lib, tiles: HashMap::new(), thumbs: HashMap::new(), frame: 0, prefetch: Vec::new(), prefetch_px: 0, playing_px: None, art_job: Default::default(), art_req: (u64::MAX, 0), panel_bg: None, hero: None, bg_grey: None, strip: None, warm: None, text_pool: None, widths: RefCell::default(), caps: RefCell::default(), pool: None, small: HashMap::new(), icon_sprites: RefCell::default(), shape_sprites: RefCell::default(), strip_pad: 0, text_clip: None, text_clip_x: None, marquee: (u64::MAX, Instant::now()), under: Vec::new(), drawn: None,
             tab: env("RT_TAB").and_then(|v| v.parse().ok()).unwrap_or(0), sort: 0, open: env("RT_OPEN").and_then(|v| v.parse().ok()).or(if bench { Some(alb) } else { None }), reveal: true, show_panel: false, tile_hold: None,
             art_sel: env("RT_ARTSEL").and_then(|v| v.parse().ok()), gen_sel: env("RT_GENRE").and_then(|v| v.parse().ok()), art_alb: env("RT_ARTALB").and_then(|v| v.parse().ok()), folder: env("RT_FOLDER").and_then(|v| v.parse().ok()).unwrap_or(0), list_reveal: true, pos: [0; 4], target: [0; 4], anim_t: Instant::now(), scrollers: Vec::new(), goto: None, goto_row: None,
@@ -946,7 +930,6 @@ impl App {
         if let Some(v) = env("RT_TAGEDIT") { app.tag_open(v.split(',').filter_map(|x| x.parse().ok()).collect()); }
         if env("RT_FOCUS").is_some() { app.focus = true; app.sug_refresh(); app.sb.pick = env("RT_PICK").and_then(|v| v.parse().ok()); }
         if app.open.is_some() && app.tab == 0 { app.reveal = true; }
-        app.icon = icon_paths(30.0, 1.12);
         if env("RT_CLICKOPEN").is_some() { app.reveal = false; app.show_panel = true; } // as if the cover was just clicked
         // testing: RT_SELALB=<rank>,<rank>.. chooses those albums of the Albums grid
         if let Some(v) = env("RT_SELALB") { for r in v.split(',').filter_map(|x| x.parse::<u64>().ok()) { if let Some(&al) = app.lib.ids(library::List::Albums, r, r + 1).first() { app.sel_albums.insert(al, r); } } app.album_list = Some(library::List::Albums); }
@@ -1104,6 +1087,17 @@ impl App {
     fn clip_px(&self, top: f32, bottom: f32) -> (i32, i32) {
         let (a, z) = self.strip.map_or((top, bottom), |(a, z)| (a.max(top), z.min(bottom)));
         ((a * self.s).round() as i32, (z * self.s).round() as i32)
+    }
+    /// The app's mark (its icon) centred at (cx, cy) DIPs, MARK_DIP across.
+    pub(crate) unsafe fn draw_mark(&mut self, cx: f32, cy: f32) {
+        let px = (MARK_DIP * self.s).round() as u32;
+        if self.mark.as_ref().map_or(true, |m| m.width() != px) {
+            let src = MARK.iter().find(|m| m.0 >= px).unwrap_or(&MARK[3]).1;
+            self.mark = decode_at(&self.wic, src, px, px);
+        }
+        let Some(m) = &self.mark else { return };
+        let (x, y) = (((cx - MARK_DIP / 2.0) * self.s).round() as i32, ((cy - MARK_DIP / 2.0) * self.s).round() as i32);
+        composite(self.px(), self.canvas.w as i32, self.canvas.h as i32, m, x, y, 0, (TOP * self.s).round() as i32);
     }
     unsafe fn icon(&self, ic: &icons::Icon, x: f32, y: f32, size: f32, color: u32) { draw_icon(&mut self.pm(), ic, x, y, size, color, self.s); }
     fn hit(&mut self, r: (f32, f32, f32, f32), c: Click) { if self.paging { self.page_hits.push((r, c)) } else { self.hits.push((r, c)) } }

@@ -263,7 +263,6 @@ impl App {
         let sort_r = sl - 22.0; // the sort block ends a little left of search
         {
             let mut pm = self.pm();
-            let sc = ts::Transform::from_scale(s, s);
             // over the side pane (the page's own shadows are drawn with it, so a glide frame can move the page)
             let x0 = (self.content_w() * s).round();
             if x0 < cw {
@@ -271,10 +270,9 @@ impl App {
                 shadow(&mut pm, ((h - BAR) * s).round(), ((h - BAR - 12.0) * s).round(), x0, cw);
             }
             if let Some(r) = ts::Rect::from_ltrb(0.0, 0.0, cw, (TOP * s).round()) { pm.fill_rect(r, &paint(BAR_TONE, false), ts::Transform::identity(), None); }
-            // the left end: the mark
-            for (g, path) in &self.icon { pm.fill_path(path, &paint(*g, true), ts::FillRule::Winding, sc, None); }
             if self.has_sort() { draw_icon(&mut pm, &self.ic.chevron, sort_r - 10.0, TY - 4.0, 10.0, T2, s); }
         }
+        self.draw_mark(30.0, TY); // the left end: the mark (the app's icon), which opens the menu
         if show_count { self.rect(tabs_end + 4.0, TY - 7.0, tabs_end + 5.0, TY + 7.0, 0x2a2a2a); } // hairline after the tabs
         for (k, hot) in [Hot::Min, Hot::Max, Hot::Close].iter().enumerate() {
             let (bx, cx) = (w - 138.0 + k as f32 * 46.0, w - 138.0 + k as f32 * 46.0 + 23.0);
