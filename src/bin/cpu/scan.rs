@@ -460,15 +460,21 @@ fn majority<'a>(it: impl Iterator<Item = &'a str> + Clone, n: usize) -> Option<S
     if it.clone().filter(|s| !s.is_empty()).count() * 2 < n { return None; }
     most_common(it)
 }
-/// The timed lines of the .lrc file beside a track ([mm:ss.xx] text), in the file's order.
+/// The lines of the .lrc file beside a track: its timed lines ([mm:ss.xx] text) in the file's order; or, when it has
+/// none, its plain lines at time -1 (lyrics without timing), its [tag:value] lines left out.
 pub fn lrc(track: &Path) -> Vec<(f64, String)> {
     let Ok(txt) = std::fs::read(track.with_extension("lrc")) else { return Vec::new() };
-    String::from_utf8_lossy(&txt).lines().filter_map(|ln| {
+    let txt = String::from_utf8_lossy(&txt);
+    let txt = txt.trim_start_matches('\u{feff}');
+    let timed: Vec<(f64, String)> = txt.lines().filter_map(|ln| {
         let (ts, text) = ln.trim().strip_prefix('[')?.split_once(']')?;
         let (mm, ss) = ts.split_once(':')?;
         let at = mm.parse::<f64>().ok()? * 60.0 + ss.parse::<f64>().ok()?;
         (!text.trim().is_empty()).then(|| (at, text.trim().to_string()))
-    }).collect()
+    }).collect();
+    if !timed.is_empty() { return timed; }
+    let tag = |ln: &str| ln.starts_with('[') && ln.ends_with(']') && ln[1..].split_once(':').is_some_and(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphabetic()));
+    txt.lines().map(str::trim).filter(|ln| !ln.is_empty() && !tag(ln)).map(|ln| (-1.0, ln.to_string())).collect()
 }
 
 /// A file's tags as the scanner reads them (for one opened from outside the music folders); None when it can't be read.

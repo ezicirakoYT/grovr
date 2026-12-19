@@ -142,19 +142,9 @@ impl App {
         }
         match &e.cover { CoverEdit::Keep => {} CoverEdit::Replace(b, _) => ed.cover = Some(Some(b.clone())), CoverEdit::Remove => ed.cover = Some(None) }
         if ed.is_empty() { self.tag_close(); return; }
-        // the values before, one line per file
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let mut log = String::new();
-        for (&t, p) in e.tracks.iter().zip(&e.paths) {
-            let v = self.lib.tag_values(t);
-            let names = ["title", "artist", "album", "album_artist", "year", "track", "disc", "genre"];
-            let before = names.iter().zip(&v).map(|(n, x)| format!("{}:{}", js(n), js(x))).collect::<Vec<_>>().join(",");
-            log.push_str(&format!("{{\"time\":{now},\"path\":{},\"before\":{{{before}}}}}\n", js(&p.to_string_lossy())));
-        }
-        {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.lib.dir.join("tag_backup.jsonl")) { let _ = f.write_all(log.as_bytes()); }
-        }
+        let tracks = e.tracks.clone();
+        self.tag_backup(&tracks);
+        let Some(e) = &mut self.tags else { return };
         let paths = e.paths.clone();
         let errors = e.errors.clone();
         errors.lock().unwrap().clear();
@@ -170,6 +160,19 @@ impl App {
             }
             unsafe { let _ = PostMessageW(HWND(hwnd as _), WM_TAGS, WPARAM(usize::MAX), LPARAM(0)); }
         });
+    }
+    /// The values these tracks have, kept before they're changed: one line per file in tag_backup.jsonl.
+    pub(crate) fn tag_backup(&self, tracks: &[u64]) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let mut log = String::new();
+        for &t in tracks {
+            let v = self.lib.tag_values(t);
+            let names = ["title", "artist", "album", "album_artist", "year", "track", "disc", "genre"];
+            let before = names.iter().zip(&v).map(|(n, x)| format!("{}:{}", js(n), js(x))).collect::<Vec<_>>().join(",");
+            log.push_str(&format!("{{\"time\":{now},\"path\":{},\"before\":{{{before}}}}}\n", js(&self.lib.path(t).to_string_lossy())));
+        }
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.lib.dir.join("tag_backup.jsonl")) { let _ = f.write_all(log.as_bytes()); }
     }
     /// The saving thread's news.
     pub(crate) fn tag_progress(&mut self, n: usize) {

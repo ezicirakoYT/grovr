@@ -29,7 +29,7 @@ pub(crate) struct Found { gen: u64, cands: Vec<Cand>, busy: u8, failed: Vec<&'st
 
 pub(crate) struct CoverFind {
     album: u64, tracks: Vec<u64>, title: String, artist: String,
-    query: Vec<u16>, caret: usize, all: bool, searched: Vec<u16>,
+    query: card::Line, searched: Vec<u16>,
     found: Arc<Mutex<Found>>, gen: u64, sel: Option<u64>,
     /// Thumbnails at the tiles' size, made once per size.
     scaled: HashMap<(u64, u32), ts::Pixmap>,
@@ -46,9 +46,8 @@ impl App {
         let tracks = self.lib.album_tracks(album);
         if tracks.is_empty() { self.find = None; return; }
         let artist = if a.artist.eq_ignore_ascii_case("various artists") { String::new() } else { a.artist.clone() };
-        let q = w16(format!("{artist} {}", a.title).trim());
         self.find = Some(CoverFind {
-            album, tracks, title: a.title.clone(), artist, caret: q.len(), all: true, query: q, searched: Vec::new(),
+            album, tracks, title: a.title.clone(), query: card::Line::new(format!("{artist} {}", a.title).trim()), artist, searched: Vec::new(),
             found: Arc::default(), gen: 0, sel: None, scaled: HashMap::new(), saving: None, msg: String::new(), errors: Arc::default(), done: Arc::default(), walk, seen,
         });
         self.focus = false;
@@ -61,9 +60,9 @@ impl App {
     fn find_search(&mut self) {
         let hwnd = self.hwnd.0 as isize;
         let Some(f) = &mut self.find else { return };
-        let q = String::from_utf16_lossy(&f.query).trim().to_string();
+        let q = f.query.string();
         if q.is_empty() { return; }
-        f.searched = f.query.clone();
+        f.searched = f.query.text.clone();
         f.gen += 1;
         f.sel = None;
         f.scaled.clear();
@@ -174,38 +173,16 @@ impl App {
     pub(crate) fn find_key(&mut self, k: VIRTUAL_KEY, ctrl: bool) -> bool {
         let Some(f) = &mut self.find else { return false };
         if f.saving.is_some() { return true; }
-        let n = f.query.len();
         match k {
             VK_ESCAPE => self.find_close(),
             // Enter: searches for new text; else uses the chosen cover
-            VK_RETURN => { if f.query != f.searched { self.find_search(); } else { self.find_use(); } }
-            VK_BACK => { if f.all { f.query.clear(); f.caret = 0; } else if f.caret > 0 { f.caret -= 1; f.query.remove(f.caret); } f.all = false; }
-            VK_DELETE => { if f.all { f.query.clear(); f.caret = 0; } else if f.caret < n { f.query.remove(f.caret); } f.all = false; }
-            VK_LEFT => { f.caret = if f.all { 0 } else { f.caret.saturating_sub(1) }; f.all = false; }
-            VK_RIGHT => { f.caret = if f.all { n } else { (f.caret + 1).min(n) }; f.all = false; }
-            VK_HOME => { f.caret = 0; f.all = false; }
-            VK_END => { f.caret = n; f.all = false; }
-            VK_A if ctrl => f.all = n > 0,
-            VK_C if ctrl => { if f.all { unsafe { searchbox::clip_set(&f.query) } } }
-            VK_X if ctrl => { if f.all { unsafe { searchbox::clip_set(&f.query) }; f.query.clear(); f.caret = 0; f.all = false; } }
-            VK_V if ctrl => {
-                if let Some(v) = unsafe { searchbox::clip_get() } {
-                    let v: Vec<u16> = v.into_iter().map(|c| if c == 13 || c == 10 || c == 9 { 32 } else { c }).filter(|&c| c >= 32).collect();
-                    if f.all { f.query.clear(); f.caret = 0; f.all = false; }
-                    f.query.splice(f.caret..f.caret, v.iter().copied());
-                    f.caret += v.len();
-                }
-            }
-            _ => {}
+            VK_RETURN => { if f.query.text != f.searched { self.find_search(); } else { self.find_use(); } }
+            _ => { f.query.key(k, ctrl); }
         }
         true
     }
     pub(crate) fn find_char(&mut self, ch: u16) -> bool {
-        let Some(f) = &mut self.find else { return false };
-        if ch < 32 || ch == 127 || f.saving.is_some() { return true; }
-        if f.all { f.query.clear(); f.caret = 0; f.all = false; }
-        f.query.insert(f.caret, ch);
-        f.caret += 1;
+        if let Some(f) = &mut self.find { if f.saving.is_none() { f.query.char(ch); } }
         true
     }
     pub(crate) fn find_click(&mut self, c: Click) {
@@ -226,9 +203,7 @@ impl App {
 
     /// The card's box (l, t, r, b), and its grid: left, top, tile side, gap.
     fn find_geo(&self) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
-        let (cw, ch) = ((self.w - 80.0).min(860.0), (self.h - 60.0).min(600.0));
-        let (l, t) = (((self.w - cw) / 2.0).round(), ((self.h - ch) / 2.0).round());
-        let (r, b) = (l + cw, t + ch);
+        let (l, t, r, b) = self.card_box(860.0, 600.0);
         let (gap, cap) = (14.0, 38.0);
         let (gl, gt, gb) = (l + 28.0, t + 128.0, b - 28.0 - 32.0 - 20.0);
         let side = ((r - 28.0 - gl - 4.0 * gap) / 5.0).min((gb - gt - 2.0 * cap - gap) / 2.0).floor().max(40.0);
@@ -257,29 +232,14 @@ impl App {
         let Some(f) = &self.find else { return };
         let (album, n, saving, sel) = (f.album, f.tracks.len(), f.saving, f.sel);
         let sub = [f.title.as_str(), f.artist.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" \u{00b7} ") + &format!(" \u{00b7} {n} track{}", if n == 1 { "" } else { "s" });
-        let (query, caret, all) = (f.query.clone(), f.caret, f.all);
-        // the page dimmed, and nothing under the card answers the pointer
-        self.rrect(0.0, 0.0, self.w, self.h, 0.0, 0x000000, 150);
-        self.hit((0.0, 0.0, self.w, self.h), Click::Block);
-        for k in (1..=5).rev() { let e = k as f32 * 4.0; self.rrect(l - e * 0.5, t - e * 0.3 + 8.0, r + e * 0.5, b + e + 6.0, 12.0 + e, 0x000000, 30); }
-        self.rrect(l, t, r, b, 12.0, 0x1c1c1c, 255);
-        texts.push(Text { s: w16("Find a cover"), font: F_PANEL_TITLE, r: (l + 28.0, t + 20.0, r - 60.0, t + 46.0), color: T1, right: false, spacing: false });
-        texts.push(Text { s: w16(&sub), font: F_SMALL12, r: (l + 28.0, t + 46.0, r - 60.0, t + 64.0), color: T3, right: false, spacing: false });
-        self.icon(&self.ic.close16, r - 40.0, t + 22.0, 16.0, T2);
-        if saving.is_none() { self.hit((r - 48.0, t + 14.0, 32.0, 32.0), Click::CoverCancel); }
+        self.card_frame(texts, (l, t, r, b), "Find a cover", &sub, saving.is_none().then_some(Click::CoverCancel));
         // the search box (it has the keys) and its button
-        let (fy, bw) = (t + 80.0, self.text_w(&w16("Search"), F_BODY) + 36.0);
-        let (fl, fr) = (l + 28.0, r - 28.0 - bw - 10.0);
-        self.rrect(fl, fy, fr, fy + 32.0, 5.0, 0x2a2a2a, 255);
-        self.rrect(fl, fy + 31.0, fr, fy + 32.0, 0.0, 0x6a6a6a, 255);
-        self.icon(&self.ic.search, fl + 10.0, fy + 9.0, 14.0, T3);
-        let tx = fl + 32.0;
-        if all && !query.is_empty() { let w = self.text_w(&query, F_BODY); self.rect(tx - 1.0, fy + 8.0, (tx + w + 1.0).min(fr - 6.0), fy + 24.0, 0x3d4a5c); }
-        texts.push(Text { s: query.clone(), font: F_BODY, r: (tx, fy, fr - 8.0, fy + 32.0), color: T1, right: false, spacing: false });
-        if !all { let cx = (tx + self.text_w(&query[..caret.min(query.len())], F_BODY)).min(fr - 7.0); self.rect(cx, fy + 8.0, cx + 1.0, fy + 24.0, T1); }
-        self.rrect(fr + 10.0, fy, r - 28.0, fy + 32.0, 5.0, 0x262626, 255);
-        texts.push(Text { s: w16("Search"), font: F_BODY, r: (fr + 10.0, fy, r - 28.0, fy + 32.0), color: T1, right: false, spacing: false }.centered(self.text_w(&w16("Search"), F_BODY)));
-        if saving.is_none() { self.hit((fr + 10.0, fy, bw, 32.0), Click::CoverSearch); }
+        let fy = t + 80.0;
+        let bx = r - 28.0 - self.button_w("Search", false);
+        let q = self.find.as_mut().map(|f| std::mem::take(&mut f.query)).unwrap_or_default();
+        self.line_box(texts, &q, l + 28.0, fy, bx - 10.0);
+        if let Some(f) = &mut self.find { f.query = q; }
+        self.card_button(texts, bx, fy, "Search", false, saving.is_none(), Click::CoverSearch);
         // the grid: the current cover, then what was found (best first), then where more is still coming
         let tile = |i: usize| (gl + (i % 5) as f32 * (side + gap), gt + (i / 5) as f32 * (side + 38.0 + gap));
         let (x, y) = tile(0);
@@ -311,23 +271,12 @@ impl App {
         }
         // at the bottom: the next album without a cover, how it's going, Cancel and Use this cover
         let by = b - 28.0 - 32.0;
-        let use_w = self.text_w(&w16("Use this cover"), F_SEMI) + 40.0;
-        let cancel_w = self.text_w(&w16("Cancel"), F_BODY) + 36.0;
-        let next_w = self.text_w(&w16("Next without a cover"), F_BODY) + 36.0;
-        let ux = r - 28.0 - use_w;
-        let cx = ux - 10.0 - cancel_w;
-        let ready = sel.is_some() && saving.is_none();
-        self.rrect(ux, by, ux + use_w, by + 32.0, 6.0, if ready { 0xdedede } else { 0x3a3a3a }, 255);
-        texts.push(Text { s: w16("Use this cover"), font: F_SEMI, r: (ux, by, ux + use_w, by + 32.0), color: if ready { 0x141414 } else { 0x8a8a8a }, right: false, spacing: false }.centered(self.text_w(&w16("Use this cover"), F_SEMI)));
-        self.rrect(cx, by, cx + cancel_w, by + 32.0, 6.0, 0x262626, 255);
-        texts.push(Text { s: w16("Cancel"), font: F_BODY, r: (cx, by, cx + cancel_w, by + 32.0), color: if saving.is_none() { T1 } else { T3 }, right: false, spacing: false }.centered(self.text_w(&w16("Cancel"), F_BODY)));
-        self.rrect(l + 28.0, by, l + 28.0 + next_w, by + 32.0, 6.0, 0x262626, 255);
-        texts.push(Text { s: w16("Next without a cover"), font: F_BODY, r: (l + 28.0, by, l + 28.0 + next_w, by + 32.0), color: if saving.is_none() { T1 } else { T3 }, right: false, spacing: false }.centered(self.text_w(&w16("Next without a cover"), F_BODY)));
-        if saving.is_none() {
-            if ready { self.hit((ux, by, use_w, 32.0), Click::CoverUse); }
-            self.hit((cx, by, cancel_w, 32.0), Click::CoverCancel);
-            self.hit((l + 28.0, by, next_w, 32.0), Click::CoverNext);
-        }
+        let ux = r - 28.0 - self.button_w("Use this cover", true);
+        let cx = ux - 10.0 - self.button_w("Cancel", false);
+        let next_w = self.button_w("Next without a cover", false);
+        self.card_button(texts, ux, by, "Use this cover", true, sel.is_some() && saving.is_none(), Click::CoverUse);
+        self.card_button(texts, cx, by, "Cancel", false, saving.is_none(), Click::CoverCancel);
+        self.card_button(texts, l + 28.0, by, "Next without a cover", false, saving.is_none(), Click::CoverNext);
         let msg = match (saving, &self.find) {
             (Some((d, tt)), _) => format!("Saving into {d} of {tt} files\u{2026}"),
             (None, Some(f)) if !f.msg.is_empty() => f.msg.clone(),
@@ -462,7 +411,7 @@ fn folder_cover(dir: &Path, bytes: &[u8], ext: &str) -> std::io::Result<()> {
     Ok(())
 }
 /// "cover (old).jpg", or "cover (old 2).jpg" … when that's taken.
-fn old_name(p: &Path) -> PathBuf {
+pub(crate) fn old_name(p: &Path) -> PathBuf {
     let (stem, ext) = (p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), p.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
     (1..).map(|k| p.with_file_name(if k == 1 { format!("{stem} (old).{ext}") } else { format!("{stem} (old {k}).{ext}") })).find(|q| !q.exists()).unwrap()
 }

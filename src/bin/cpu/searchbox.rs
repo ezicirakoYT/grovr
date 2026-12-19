@@ -390,7 +390,7 @@ impl App {
             }
             Sug::Lyric(t, line) => {
                 // the song from the line, with its words showing
-                let at = self.lib.lyrics(t).into_iter().find(|(_, l)| *l == line).map(|(s, _)| s).unwrap_or(0.0);
+                let at = self.lib.lyrics(t).into_iter().find(|(_, l)| *l == line).map(|(s, _)| s).unwrap_or(0.0).max(0.0);
                 let ids = self.lib.album_tracks(self.lib.track(t).album);
                 let i = ids.iter().position(|&x| x == t).unwrap_or(0);
                 self.qi = i as u64; self.queue = Queue::List(ids); self.jump(Region::Side, 0);

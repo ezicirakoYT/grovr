@@ -41,6 +41,9 @@ mod tip;
 mod net;
 mod json;
 mod coverfind;
+mod card;
+mod lyricfind;
+mod tagfind;
 use library::Library;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -646,7 +649,10 @@ enum Click {
     AppMenu, MenuItem(usize), Tab(usize), Sort, Search,
     SearchClear, Sug(u8), RecentDel(u8), SugPanel, UseMusic, GenreRow(u64), GenrePlay(u64), AutoDj,
     TagField(u8), TagCover(u8), TagSave, TagCancel,
-    CoverTile(u8), CoverSearch, CoverUse, CoverNext, CoverCancel, // the cover finder's results, Search, Use this cover, Next without a cover, Cancel
+    CoverTile(u8), CoverSearch, CoverUse, CoverNext, CoverCancel,
+    LyrRow(u32), LyrTick(u32), LyrSave, LyrCancel, // the lyrics finder's song, its tick, Save, Cancel
+    TagfRel(u8), TagfField(u8), TagfSearch, TagfApply, TagfCancel, // the tag finder's release, kind of change, Search, Apply, Cancel
+    // the cover finder's results, Search, Use this cover, Next without a cover, Cancel
     // the tag editor's field, cover buttons (0 change, 1 remove), Save, Cancel // the search box's ×, a suggestion, a recent search's ×, the suggestions' surface
     // Tile: an album and its rank in the grid's list
     Tile(u64, u64), PanelClose, PanelPlay(u64), Track(u64, u64, u8), ArtistRow(u64), ArtistPlay(u64), ArtistShuffle(u64),
@@ -663,7 +669,7 @@ enum Drag { Seek, Vol, Eq(u8), Thumb(Region, f32), Rows, Text, Queue }
 /// whole album (a cover) rather than chosen rows.
 struct CtxMenu { x: f32, y: f32, items: Vec<(&'static str, Act)>, tracks: Vec<u64>, album: u64, whole: bool }
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Act { Play, PlayNext, Queue, Album, Artist, Folder, AddTo, Unlist, Rename, Delete, Dj(u8), Tags, FindCover }
+enum Act { Play, PlayNext, Queue, Album, Artist, Folder, AddTo, Unlist, Rename, Delete, Dj(u8), Tags, FindCover, FindLyrics, FindTags }
 
 /// Where Auto DJ picks from. A genre is kept by name (ids change with a rescan).
 #[derive(Clone, PartialEq, Debug)]
@@ -793,6 +799,7 @@ struct App {
     /// The settings page (over the library); the chosen rows, the row a Shift+click extends from (list, index); the
     /// right-click menu
     find: Option<coverfind::CoverFind>, // the cover finder's card
+    lyr_find: Option<lyricfind::LyricFind>, tag_find: Option<tagfind::TagFind>, // the lyrics and tag finders' cards
     tags: Option<tagedit::TagEdit>, pick_cover: bool, // the tag editor, and its cover picker to open after the click
     quiet_until: Option<Instant>, // the folder watcher's news is let pass until then (Grovr's own tag writes)
     listen: Option<(u64, f32)>, // the track being heard and the furthest point reached in it (plays and skips)
@@ -885,7 +892,7 @@ impl App {
             pane: match env("RT_PANE").as_deref() { Some("lyrics") => Some(Pane::Lyrics), Some("queue") => Some(Pane::Queue), Some("eq") => Some(Pane::Eq), Some("keys") => Some(Pane::Keys), Some("about") => Some(Pane::About), _ => None },
             menu: env("RT_MENU").is_some(),
             queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, scan_again: false, outside_done: Default::default(), burst: None, out_drag: None, card_art: None, win_title: u64::MAX,
-            tick_ms: 250, lyr: LyrAnim::default(), wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, find: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
+            tick_ms: 250, lyr: LyrAnim::default(), wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, find: None, lyr_find: None, tag_find: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
             au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
             eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false, share: share::default_apps(), also: Vec::new() },
             rng: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)) | 1,
@@ -914,6 +921,9 @@ impl App {
         // testing: RT_DRAGIMG=<out> with RT_DRAGTRACKS=<id>,<id>.. writes the drag's picture (w, h, premultiplied BGRA)
         if env("RT_DRAGIMG").is_some() { let t: Vec<u64> = env("RT_DRAGTRACKS").unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect(); if let Some(im) = app.drag_image(&t) { let _ = DeleteObject(im.bmp); } }
         // testing: RT_TAGEDIT=<id>,<id>.. opens the tag editor on those tracks
+        // testing: RT_FINDLYR=<album> / RT_FINDTAGS=<album> open the lyrics / tag finder on an album and wait for its search
+        if let Some(a) = env("RT_FINDLYR").and_then(|v| v.parse().ok()) { let t = app.lib.album_tracks(a); app.lyr_open(t, Some(a)); app.lyr_wait(); }
+        if let Some(a) = env("RT_FINDTAGS").and_then(|v| v.parse().ok()) { app.tagf_open(a); app.tagf_wait(); }
         if let Some(v) = env("RT_TAGEDIT") { app.tag_open(v.split(',').filter_map(|x| x.parse().ok()).collect()); if let Some(p) = env("RT_TAGCOVER") { app.tag_cover_file(&p); } }
         // testing: RT_FINDCOVER=<album> opens the cover finder and waits for its search; RT_FINDSEL=<n> chooses the nth result
         if let Some(a) = env("RT_FINDCOVER").and_then(|v| v.parse().ok()) { app.find_open(a, false, Default::default()); app.find_wait(env("RT_FINDSEL").and_then(|v| v.parse().ok())); }
@@ -1473,6 +1483,8 @@ impl App {
         if self.main_drop() { self.draw_drop(&mut texts); self.flush(&mut texts); }
         if self.tags.is_some() { self.draw_tags(&mut texts); self.flush(&mut texts); }
         if self.find.is_some() { self.draw_find(&mut texts); self.flush(&mut texts); }
+        if self.lyr_find.is_some() { self.draw_lyr(&mut texts); self.flush(&mut texts); }
+        if self.tag_find.is_some() { self.draw_tagf(&mut texts); self.flush(&mut texts); }
         if self.tip.is_some() { self.draw_tip(0.0); }
         self.forget(false);
         prof.push(("rest", tk.elapsed().as_secs_f32() * 1000.0));
@@ -1508,7 +1520,7 @@ impl App {
         if IsIconic(self.hwnd).as_bool() { return RECT::default(); }
         // a tooltip or an open dropdown would move with the page: a tooltip goes, and the frame is drawn whole
         let had_tip = self.tip.take().is_some();
-        if had_tip || self.sug_visible() || self.tags.is_some() || self.find.is_some() || self.main_drop() { let _ = self.render(); return RECT { left: 0, top: 0, right: self.canvas.w as i32, bottom: self.canvas.h as i32 }; }
+        if had_tip || self.sug_visible() || self.tags.is_some() || self.find.is_some() || self.lyr_find.is_some() || self.tag_find.is_some() || self.main_drop() { let _ = self.render(); return RECT { left: 0, top: 0, right: self.canvas.w as i32, bottom: self.canvas.h as i32 }; }
         let t0 = Instant::now();
         self.frame = self.frame.wrapping_add(1);
         self.sprite_gen = self.sprite_gen.wrapping_add(1);
@@ -2038,6 +2050,7 @@ impl App {
         if self.lyrics.as_ref().map(|l| l.0) != Some(cur) { self.lyrics = Some((cur, self.lib.lyrics(cur))); }
         let l = &self.lyrics.as_ref()?.1;
         if l.is_empty() { return None; }
+        if l.iter().all(|x| x.0 < 0.0) { let d = self.lib.track(cur).secs.max(1.0); return Some(((self.pos_s / d * l.len() as f32) as usize).min(l.len() - 1)); }
         Some(l.iter().rposition(|(t, _)| *t <= self.pos_s).unwrap_or(0))
     }
 
@@ -2075,7 +2088,7 @@ impl App {
             Click::Goto => { self.goto = Some(Vec::new()); self.focus = false; }
             // a lyric line: play from where it's sung
             Click::Lyric(i) => {
-                if let Some(at) = self.lyrics.as_ref().and_then(|l| l.1.get(i as usize)).map(|x| x.0) { self.playing = true; self.seek(at); }
+                if let Some(at) = self.lyrics.as_ref().and_then(|l| l.1.get(i as usize)).map(|x| x.0).filter(|&t| t >= 0.0) { self.playing = true; self.seek(at); }
             }
             Click::Folder(f) => self.open_folder(f),
             Click::AppMenu => self.menu = !self.menu,
@@ -2165,6 +2178,8 @@ impl App {
             Click::AutoDj => { self.autodj ^= true; self.dj_fill(); }
             Click::TagField(_) | Click::TagCover(_) | Click::TagSave | Click::TagCancel => self.tag_click(c),
             Click::CoverTile(_) | Click::CoverSearch | Click::CoverUse | Click::CoverNext | Click::CoverCancel => self.find_click(c),
+            Click::LyrRow(_) | Click::LyrTick(_) | Click::LyrSave | Click::LyrCancel => self.lyr_click(c),
+            Click::TagfRel(_) | Click::TagfField(_) | Click::TagfSearch | Click::TagfApply | Click::TagfCancel => self.tagf_click(c),
             Click::Repeat => { self.repeat = (self.repeat + 1) % 3; if self.gen != 0 { self.send_next(); } }
         }
         true
@@ -2243,6 +2258,8 @@ impl App {
         items.push(("Show in folder", Act::Folder));
         items.push(("Edit tags\u{2026}", Act::Tags));
         items.push(("Find cover online\u{2026}", Act::FindCover));
+        items.push(("Find lyrics online\u{2026}", Act::FindLyrics));
+        items.push(("Find tags online\u{2026}", Act::FindTags));
         let tracks = self.pl_ctx(&mut items, tracks, x, y);
         self.ctx = Some(CtxMenu { x, y, items, tracks, album, whole });
         true
@@ -2260,6 +2277,8 @@ impl App {
             Act::AddTo | Act::Unlist | Act::Rename | Act::Delete => self.pl_act(a, m),
             Act::Tags => self.tag_open(m.tracks),
             Act::FindCover => self.find_open(m.album, false, Default::default()),
+            Act::FindLyrics => self.lyr_open(m.tracks, Some(m.album)),
+            Act::FindTags => self.tagf_open(m.album),
             Act::Dj(k) => {
                 let (g, q) = self.dj_choices.clone();
                 self.dj = match k { 1 => Dj::Library, 2 => g.map(Dj::Genre).unwrap_or(Dj::Similar), 3 => q.map(Dj::Search).unwrap_or(Dj::Similar), _ => Dj::Similar };
@@ -2364,7 +2383,9 @@ impl App {
 
     fn key(&mut self, vk: u16, ctrl: bool) -> bool {
         // the tag editor's fields take the keys while it's open (and the search box isn't)
-        if self.find.is_some() { return self.find_key(VIRTUAL_KEY(vk), ctrl) || true; } // the card is modal
+        if self.lyr_find.is_some() { return self.lyr_key(VIRTUAL_KEY(vk)); } // the cards are modal
+        if self.tag_find.is_some() { return self.tagf_key(VIRTUAL_KEY(vk), ctrl); }
+        if self.find.is_some() { return self.find_key(VIRTUAL_KEY(vk), ctrl) || true; }
         if self.tags.is_some() { return self.tag_key(VIRTUAL_KEY(vk), ctrl) || true; } // the card is modal
         // an open dropdown takes the arrows, Home / End, Enter, Space, Esc and Tab; any other key closes it and goes on
         if self.main_drop() { if self.drop_key(vk).is_some() { return true; } self.drop = None; self.hot = Hot::None; }
@@ -2417,6 +2438,8 @@ impl App {
         true
     }
     fn type_char(&mut self, ch: u16) -> bool {
+        if self.lyr_find.is_some() { return true; }
+        if self.tag_find.is_some() { return self.tagf_char(ch); }
         if self.find.is_some() { return self.find_char(ch); }
         if self.tags.is_some() { return self.tag_char(ch); }
         if let Some(r) = self.pl_char(ch) { return r; }
@@ -2705,7 +2728,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if with_app(|a| a.tip_hide()) == Some(true) { repaint(hwnd); } // it would scroll with the page
                 // the wheel closes an open dropdown (or the suggestions) and scrolls nothing; the tag editor keeps the page
                 // put under it
-                if with_app(|a| if a.sug_visible() { a.sb.shut = true; let _ = a.render(); true } else if a.main_drop() { a.drop = None; a.hot = Hot::None; let _ = a.render(); true } else { a.tags.is_some() }) == Some(true) { repaint(hwnd); return LRESULT(0); }
+                if with_app(|a| if a.sug_visible() { a.sb.shut = true; let _ = a.render(); true } else if a.main_drop() { a.drop = None; a.hot = Hot::None; let _ = a.render(); true } else { let d = ((wp.0 >> 16) & 0xffff) as i16 as f32 / 120.0; let c = a.card_wheel(d); if c { let _ = a.render(); } c }) == Some(true) { repaint(hwnd); return LRESULT(0); }
                 let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32;
                 let mut p = POINT { x: xy(lp).0, y: xy(lp).1 };
                 let _ = ScreenToClient(hwnd, &mut p);
@@ -2920,6 +2943,8 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if with_app(|a| a.quiet_until.is_some_and(|t| Instant::now() < t)) != Some(true) { SetTimer(hwnd, 12, 4000, None); }
                 return LRESULT(0);
             }
+            lyricfind::WM_LYRICS => { with_app(|a| { a.lyr_news(lp.0); let _ = a.render(); }); repaint(hwnd); return LRESULT(0); }
+            tagfind::WM_TAGFIND => { with_app(|a| { a.tagf_news(wp.0, lp.0); let _ = a.render(); }); repaint(hwnd); return LRESULT(0); }
             coverfind::WM_COVERS => { with_app(|a| { a.find_news(wp.0, lp.0); let _ = a.render(); }); repaint(hwnd); return LRESULT(0); }
             tagedit::WM_TAGS => { with_app(|a| { a.tag_progress(wp.0); let _ = a.render(); }); repaint(hwnd); return LRESULT(0); }
             drag::WM_DROPPED => {

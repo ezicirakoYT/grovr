@@ -97,7 +97,9 @@ impl App {
         if self.lyr.off != target || p < 1.0 { SetTimer(self.hwnd, 11, 16, None); } else { let _ = KillTimer(self.hwnd, 11); }
         let off = (self.lyr.off * self.s).round() / self.s; // whole pixels: each line's cached image is reused
         // close greys (sung, the next line a step brighter, the one after, further on) so each step up to white is small
-        let role = |i: usize, c: usize| if i == c { T1 } else if i < c { 0x6a6a6a } else if i == c + 1 { 0xa8a8a8 } else if i == c + 2 { 0x8e8e8e } else { 0x7a7a7a };
+        // (plain lyrics, without times: every line the same, none lit)
+        let plain = self.lyrics.as_ref().is_some_and(|l| l.1.iter().all(|x| x.0 < 0.0));
+        let role = |i: usize, c: usize| if plain { 0xa8a8a8 } else if i == c { T1 } else if i < c { 0x6a6a6a } else if i == c + 1 { 0xa8a8a8 } else if i == c + 2 { 0x8e8e8e } else { 0x7a7a7a };
         let prev = self.lyr.prev.unwrap_or(ci);
         // the pane's title first; then the lines, cut at the pane's top and bottom as they slide
         self.flush(texts);
