@@ -18,7 +18,8 @@ const KEYS: [(Key, &str); 10] = [(Key::Title, "Title"), (Key::Artist, "Artist"),
 /// A field: its text, what the tracks had (None: they differ, or it isn't known), the caret, all of it chosen.
 struct Field { key: Key, text: Vec<u16>, orig: Option<String>, caret: usize, all: bool }
 
-pub(crate) enum CoverEdit { Keep, Replace(Vec<u8>), Remove }
+/// Replace: the picture's bytes, and it at the cover's size (made once).
+pub(crate) enum CoverEdit { Keep, Replace(Vec<u8>, Option<(u32, ts::Pixmap)>), Remove }
 
 pub(crate) struct TagEdit {
     tracks: Vec<u64>, paths: Vec<PathBuf>, fields: Vec<Field>, focus: Option<usize>, pub cover: CoverEdit,
@@ -115,7 +116,7 @@ impl App {
     pub(crate) fn tag_cover_file(&mut self, p: &str) {
         let Some(e) = &mut self.tags else { return };
         match std::fs::read(p) {
-            Ok(b) if b.starts_with(&[0xff, 0xd8]) || b.starts_with(b"\x89PNG") => { e.cover = CoverEdit::Replace(b); e.msg.clear(); }
+            Ok(b) if b.starts_with(&[0xff, 0xd8]) || b.starts_with(b"\x89PNG") => { e.cover = CoverEdit::Replace(b, None); e.msg.clear(); }
             Ok(_) => e.msg = "The cover must be a JPEG or PNG picture.".into(),
             Err(x) => e.msg = format!("Couldn't read the picture: {x}"),
         }
@@ -139,7 +140,7 @@ impl App {
                 Key::Track => ed.track = Some(num(&t)), Key::Disc => ed.disc = Some(num(&t)),
             }
         }
-        match &e.cover { CoverEdit::Keep => {} CoverEdit::Replace(b) => ed.cover = Some(Some(b.clone())), CoverEdit::Remove => ed.cover = Some(None) }
+        match &e.cover { CoverEdit::Keep => {} CoverEdit::Replace(b, _) => ed.cover = Some(Some(b.clone())), CoverEdit::Remove => ed.cover = Some(None) }
         if ed.is_empty() { self.tag_close(); return; }
         // the values before, one line per file
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -205,8 +206,14 @@ impl App {
     pub(crate) unsafe fn draw_tags(&mut self, texts: &mut Vec<Text>) {
         let Some(e) = &self.tags else { return };
         let (n, first, saving) = (e.tracks.len(), e.tracks[0], e.saving);
-        let cover = match &e.cover { CoverEdit::Keep => 0, CoverEdit::Replace(_) => 1, CoverEdit::Remove => 2 };
+        let cover = match &e.cover { CoverEdit::Keep => 0, CoverEdit::Replace(..) => 1, CoverEdit::Remove => 2 };
         let ((l, t, r, b), geo) = self.tag_geo();
+        // the chosen picture at the cover's size, made once
+        let cpx = (200.0 * self.s).round() as u32;
+        let wic = self.wic.clone();
+        if let Some(TagEdit { cover: CoverEdit::Replace(bytes, img), .. }) = &mut self.tags {
+            if img.as_ref().map_or(true, |x| x.0 != cpx) { *img = decode_fill(&wic, bytes, cpx, cpx, 0.5).map(|p| (cpx, p)); }
+        }
         // the page dimmed, and nothing under the card answers the pointer
         self.rrect(0.0, 0.0, self.w, self.h, 0.0, 0x000000, 150);
         self.hit((0.0, 0.0, self.w, self.h), Click::Block);
@@ -223,6 +230,7 @@ impl App {
         let album = self.lib.track(first).album;
         match cover {
             0 => self.small_cover(album, cx, cy, cs),
+            1 if matches!(&self.tags, Some(TagEdit { cover: CoverEdit::Replace(_, Some(_)), .. })) => { if let Some(TagEdit { cover: CoverEdit::Replace(_, Some((_, img))), .. }) = &self.tags { self.draw_pix(img, cx, cy); } }
             1 => { self.rrect(cx, cy, cx + cs, cy + cs, 6.0, 0x243024, 255); texts.push(Text { s: w16("New cover chosen"), font: F_BODY, r: (cx, cy, cx + cs, cy + cs), color: T1, right: false, spacing: false }.centered(self.text_w(&w16("New cover chosen"), F_BODY))); }
             _ => { self.rrect(cx, cy, cx + cs, cy + cs, 6.0, 0x262626, 255); texts.push(Text { s: w16("No cover"), font: F_BODY, r: (cx, cy, cx + cs, cy + cs), color: T3, right: false, spacing: false }.centered(self.text_w(&w16("No cover"), F_BODY))); }
         }

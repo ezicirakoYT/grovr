@@ -598,12 +598,7 @@ fn run(folders: &[PathBuf], dir: &Path, prog: &Progress) -> Result<(), String> {
     prog.done.store(0, Relaxed);
     let cdir = dir.join("covers");
     let _ = std::fs::create_dir_all(&cdir);
-    let picks: Vec<Option<PathBuf>> = albums.iter().map(|a| {
-        let mut imgs = Vec::new();
-        walk_images(&a.dir, &mut imgs, 0);
-        imgs.iter().find(|p| p.file_stem().map(|s| matches!(s.to_string_lossy().to_lowercase().as_str(), "cover" | "folder" | "front")).unwrap_or(false))
-            .or_else(|| imgs.iter().find(|p| !p.to_string_lossy().to_lowercase().contains("spectrogram"))).cloned()
-    }).collect();
+    let picks: Vec<Option<PathBuf>> = albums.iter().map(|a| folder_pick(&a.dir)).collect();
     // shared pictures: the same bytes picked for two or more albums (only files of a size seen twice are read)
     let shared: Vec<bool> = {
         let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -670,6 +665,13 @@ fn run(folders: &[PathBuf], dir: &Path, prog: &Progress) -> Result<(), String> {
     write(dir, folders, &sections, &albums, &tracks, size, &problems)
 }
 
+/// The album folder's own picture: one named cover, folder or front first, else the first that isn't a spectrogram.
+pub(crate) fn folder_pick(dir: &Path) -> Option<PathBuf> {
+    let mut imgs = Vec::new();
+    walk_images(dir, &mut imgs, 0);
+    imgs.iter().find(|p| p.file_stem().map(|s| matches!(s.to_string_lossy().to_lowercase().as_str(), "cover" | "folder" | "front")).unwrap_or(false))
+        .or_else(|| imgs.iter().find(|p| !p.to_string_lossy().to_lowercase().contains("spectrogram"))).cloned()
+}
 fn walk_images(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut items: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();

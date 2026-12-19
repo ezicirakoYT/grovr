@@ -435,6 +435,12 @@ impl Library {
         c.insert(album, d.clone());
         d
     }
+    /// The album after `after` (by number, round to the start) that has no cover, skipping `skip`.
+    pub fn next_without_cover(&self, after: u64, skip: &std::collections::HashSet<u64>) -> Option<u64> {
+        let ids: Vec<u64> = self.db.prepare_cached("SELECT id FROM albums WHERE cover < 0 ORDER BY id").and_then(|mut s| s.query_map([], |r| r.get(0))?.collect()).unwrap_or_default();
+        let k = ids.partition_point(|&a| a <= after);
+        ids[k..].iter().chain(&ids[..k]).copied().find(|a| *a != after && !skip.contains(a))
+    }
     pub fn album_tracks(&self, album: u64) -> Vec<u64> {
         if is_outside(album) { return self.out.borrow().tracks.iter().enumerate().filter(|(_, t)| t.1.album == album).map(|(i, _)| OUTSIDE | i as u64).collect(); }
         self.db.prepare_cached("SELECT id FROM tracks WHERE album=? ORDER BY pos").and_then(|mut s| s.query_map([album], |r| r.get(0))?.collect()).unwrap_or_default()

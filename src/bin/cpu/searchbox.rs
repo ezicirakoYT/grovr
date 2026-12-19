@@ -625,7 +625,7 @@ impl App {
 }
 
 /// A rounded square path (l, t, side, radius) in pixels.
-fn rounded(l: f32, t: f32, side: f32, r: f32) -> Option<ts::Path> {
+pub(crate) fn rounded(l: f32, t: f32, side: f32, r: f32) -> Option<ts::Path> {
     let mut pb = ts::PathBuilder::new();
     let (x1, y1) = (l + side, t + side);
     pb.move_to(l + r, t);

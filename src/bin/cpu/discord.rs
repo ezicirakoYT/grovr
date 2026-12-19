@@ -167,7 +167,7 @@ fn album_match(r: &str, album: &str) -> bool { field(r, "collectionName").map_or
 /// Some(None) when none is accepted (a wrong cover is worse than the icon), None when the search failed.
 fn itunes(term: &str, entity: &str, pick: impl Fn(&str) -> Option<u8>) -> Option<Option<String>> {
     let q: String = term.bytes().map(|b| match b { b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(), b' ' => "+".into(), b => format!("%{b:02X}") }).collect();
-    let body = https_get("itunes.apple.com", &format!("/search?term={q}&media=music&entity={entity}&limit=25"))?;
+    let body = crate::net::get(&format!("https://itunes.apple.com/search?term={q}&media=music&entity={entity}&limit=25"), 4 << 20)?;
     let body = String::from_utf8_lossy(&body);
     if !body.contains("\"results\"") { return None; }
     let best = body.split("{\"wrapperType\"").skip(1).filter_map(|r| Some((pick(r)?, field(r, "artworkUrl100")?))).min_by_key(|x| x.0);
@@ -192,31 +192,6 @@ fn field(obj: &str, key: &str) -> Option<String> {
     None
 }
 
-/// An HTTPS GET with Windows' own HTTP client (its proxy settings and certificates): the body, or None.
-fn https_get(host: &str, path: &str) -> Option<Vec<u8>> {
-    use windows::core::{HSTRING, PCWSTR};
-    use windows::Win32::Networking::WinHttp::*;
-    unsafe {
-        let s = WinHttpOpen(&HSTRING::from("Grovr"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
-        if s.is_null() { return None; }
-        let _ = WinHttpSetTimeouts(s, 5000, 5000, 5000, 5000);
-        let c = WinHttpConnect(s, &HSTRING::from(host), INTERNET_DEFAULT_HTTPS_PORT, 0);
-        let r = if c.is_null() { std::ptr::null_mut() } else { WinHttpOpenRequest(c, &HSTRING::from("GET"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE) };
-        let mut out = Vec::new();
-        let ok = !r.is_null() && WinHttpSendRequest(r, None, None, 0, 0, 0).is_ok() && WinHttpReceiveResponse(r, std::ptr::null_mut()).is_ok() && {
-            let mut buf = vec![0u8; 16384];
-            loop {
-                let mut got = 0u32;
-                if WinHttpReadData(r, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut got).is_err() { break false; }
-                if got == 0 { break true; }
-                out.extend_from_slice(&buf[..got as usize]);
-                if out.len() > 4 << 20 { break false; }
-            }
-        };
-        for h in [r, c, s] { if !h.is_null() { let _ = WinHttpCloseHandle(h); } }
-        ok.then_some(out)
-    }
-}
 
 #[cfg(test)]
 mod tests {
