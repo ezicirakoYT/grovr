@@ -23,9 +23,9 @@ impl App {
         let (strip0, clip0, paging0) = (self.strip.take(), self.text_clip.take(), self.paging);
         self.paging = false;
         (self.w, self.h, self.s) = (CW, CH, s);
-        if s != s0 { let _ = self.scratch.target.SetPixelsPerDip(s); }
+        if s != s0 { let _ = self.scratch.borrow().target.SetPixelsPerDip(s); }
         self.draw_card();
-        if s != s0 { let _ = self.scratch.target.SetPixelsPerDip(s0); }
+        if s != s0 { let _ = self.scratch.borrow().target.SetPixelsPerDip(s0); }
         let bmp = dib_copy(self.px(), pw, ph);
         std::mem::swap(&mut self.canvas, &mut canvas);
         (self.w, self.h, self.s) = (w0, h0, s0);
@@ -62,17 +62,15 @@ impl App {
         let r = CW - 12.0;
         let pos = self.now().min(tr.secs);
         let frac = if tr.secs > 0.0 { pos / tr.secs } else { 0.0 };
-        let mut texts = vec![
-            Text { s: w16(&tr.title), font: F_BAR_TITLE, r: (x, AY + 2.0, r, AY + 22.0), color: T1, right: false, spacing: false },
-            Text { s: w16(&tr.artist), font: F_SMALL, r: (x, AY + 22.0, r, AY + 40.0), color: T2, right: false, spacing: false },
-            Text { s: w16(&al.title), font: F_SMALL, r: (x, AY + 40.0, r, AY + 58.0), color: T3, right: false, spacing: false },
-            Text { s: w16(&fmt_time(pos)), font: F_TINY, r: (x, AY + ART - 14.0, r, AY + ART), color: T3, right: false, spacing: false },
-            Text { s: w16(&fmt_time(tr.secs)), font: F_TINY, r: (x, AY + ART - 14.0, r, AY + ART), color: T3, right: true, spacing: false },
-        ];
+        self.text(Text { s: w16(&tr.title), font: F_BAR_TITLE, r: (x, AY + 2.0, r, AY + 22.0), color: T1, right: false, spacing: false });
+        self.text(Text { s: w16(&tr.artist), font: F_SMALL, r: (x, AY + 22.0, r, AY + 40.0), color: T2, right: false, spacing: false });
+        self.text(Text { s: w16(&al.title), font: F_SMALL, r: (x, AY + 40.0, r, AY + 58.0), color: T3, right: false, spacing: false });
+        self.text(Text { s: w16(&fmt_time(pos)), font: F_TINY, r: (x, AY + ART - 14.0, r, AY + ART), color: T3, right: false, spacing: false });
+        self.text(Text { s: w16(&fmt_time(tr.secs)), font: F_TINY, r: (x, AY + ART - 14.0, r, AY + ART), color: T3, right: true, spacing: false });
         let by = AY + ART - 22.0;
         self.rrect(x, by, r, by + 3.0, 1.5, 0x3a3a3a, 255);
         if frac > 0.0 { self.rrect(x, by, x + (r - x) * frac, by + 3.0, 1.5, if self.playing { 0xdcdcdc } else { 0x8a8a8a }, 255); }
-        self.flush(&mut texts);
+        self.flush();
     }
 
     /// Aero Peek's look at the window (pointing at the preview): the last frame drawn.

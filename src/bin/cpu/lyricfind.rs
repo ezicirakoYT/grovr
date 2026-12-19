@@ -141,12 +141,12 @@ impl App {
         }
     }
 
-    pub(crate) unsafe fn draw_lyr(&mut self, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn draw_lyr(&mut self) {
         let (l, t, r, b) = self.card_box(900.0, 640.0);
         let Some(f) = &self.lyr_find else { return };
         let (what, saving) = (f.what.clone(), f.saving);
         let g = f.got.lock().unwrap().clone();
-        self.card_frame(texts, (l, t, r, b), "Find lyrics", &format!("{what} \u{00b7} from LRCLIB"), (!saving).then_some(Click::LyrCancel));
+        self.card_frame((l, t, r, b), "Find lyrics", &format!("{what} \u{00b7} from LRCLIB"), (!saving).then_some(Click::LyrCancel));
         // the songs on the left, the chosen one's lyrics on the right
         let (top, bottom) = (t + 80.0, b - 28.0 - 32.0 - 16.0);
         let split = l + ((r - l) * 0.58).round();
@@ -164,8 +164,8 @@ impl App {
             self.hit((l + 16.0, y, split - l - 24.0, ROW - 2.0), Click::LyrRow(i as u32));
             let can = text(&g[i]).is_some() && !sub;
             // the tick: whether this song's found lyrics are saved
-            if can { self.card_tick(texts, l + 26.0, y + 5.0, "", save, Some(Click::LyrTick(i as u32))); }
-            texts.push(Text { s: w16(&no), font: F_SMALL12, r: (l + 52.0, y, l + 76.0, y + ROW - 2.0), color: T3, right: false, spacing: false });
+            if can { self.card_tick(l + 26.0, y + 5.0, "", save, Some(Click::LyrTick(i as u32))); }
+            self.text(Text { s: w16(&no), font: F_SMALL12, r: (l + 52.0, y, l + 76.0, y + ROW - 2.0), color: T3, right: false, spacing: false });
             let (st, col) = match (&g[i], has, sub) {
                 (_, _, true) => ("A cue sheet's track", T3),
                 (Got::Searching, _, _) => ("Searching\u{2026}", T3),
@@ -181,9 +181,9 @@ impl App {
                 (Got::Other(..), _, _) => ("Other artist \u{00b7} check", 0xe0c48c),
             };
             let sw = 150.0;
-            texts.push(Text { s: w16(&title), font: F_BODY, r: (l + 80.0, y, split - 24.0 - sw - 56.0, y + ROW - 2.0), color: T1, right: false, spacing: false });
-            texts.push(Text { s: w16(&len), font: F_SMALL12, r: (split - 24.0 - sw - 50.0, y, split - 24.0 - sw - 8.0, y + ROW - 2.0), color: T3, right: true, spacing: false });
-            texts.push(Text { s: w16(st), font: F_SMALL12, r: (split - 16.0 - sw, y, split - 16.0, y + ROW - 2.0), color: col, right: false, spacing: false });
+            self.text(Text { s: w16(&title), font: F_BODY, r: (l + 80.0, y, split - 24.0 - sw - 56.0, y + ROW - 2.0), color: T1, right: false, spacing: false });
+            self.text(Text { s: w16(&len), font: F_SMALL12, r: (split - 24.0 - sw - 50.0, y, split - 24.0 - sw - 8.0, y + ROW - 2.0), color: T3, right: true, spacing: false });
+            self.text(Text { s: w16(st), font: F_SMALL12, r: (split - 16.0 - sw, y, split - 16.0, y + ROW - 2.0), color: col, right: false, spacing: false });
         }
         if n > per {
             // where the list is: a thin bar at its right edge
@@ -203,7 +203,7 @@ impl App {
         let lh = 21.0;
         for (k, ln) in lines.iter().take(((bottom - top - 32.0) / lh) as usize).enumerate() {
             let y = top + 16.0 + k as f32 * lh;
-            texts.push(Text { s: w16(ln), font: F_BODY, r: (split + 24.0, y, r - 44.0, y + lh), color: T2, right: false, spacing: false });
+            self.text(Text { s: w16(ln), font: F_BODY, r: (split + 24.0, y, r - 44.0, y + lh), color: T2, right: false, spacing: false });
         }
         // at the bottom: how many, Cancel and Save
         let Some(f) = &self.lyr_find else { return };
@@ -215,9 +215,9 @@ impl App {
         let save = if k == 0 { "Save".to_string() } else { format!("Save {k} lyrics") };
         let sx = r - 28.0 - self.button_w(&save, true);
         let cx = sx - 10.0 - self.button_w("Cancel", false);
-        self.card_button(texts, sx, by, &save, true, k > 0 && !saving, Click::LyrSave);
-        self.card_button(texts, cx, by, "Cancel", false, !saving, Click::LyrCancel);
-        texts.push(Text { s: w16(&msg), font: F_SMALL12, r: (l + 28.0, by, cx - 16.0, by + 32.0), color: T2, right: false, spacing: false });
+        self.card_button(sx, by, &save, true, k > 0 && !saving, Click::LyrSave);
+        self.card_button(cx, by, "Cancel", false, !saving, Click::LyrCancel);
+        self.text(Text { s: w16(&msg), font: F_SMALL12, r: (l + 28.0, by, cx - 16.0, by + 32.0), color: T2, right: false, spacing: false });
     }
 }
 fn lyr_toggle(f: &mut LyricFind, i: usize) {

@@ -22,17 +22,17 @@ pub(crate) const PIC: u64 = 1 << 63;
 impl App {
     /// A page with nothing to show: what the search was, what to try, and where else it did find something (while a
     /// broad search is still counting, only that it is).
-    pub(crate) unsafe fn empty(&mut self, texts: &mut Vec<Text>, x: f32, y: f32, w: f32, what: &str) {
-        if self.sq.is_empty() && self.lib.n_tracks == 0 { self.welcome(texts, x, y, w); return; }
+    pub(crate) unsafe fn empty(&mut self, x: f32, y: f32, w: f32, what: &str) {
+        if self.sq.is_empty() && self.lib.n_tracks == 0 { self.welcome(x, y, w); return; }
         let q = String::from_utf16_lossy(&self.query).trim().to_string();
         let line = |s: String, font: usize, top: f32, h: f32, color: u32| { let s = w16(&s); let tw = self.text_w(&s, font).min(w); Text { s, font, r: (x, top, x + w, top + h), color, right: false, spacing: false }.centered(tw) };
-        if self.sq.is_empty() { texts.push(line(format!("No {what} yet."), F_BODY, y + 40.0, 22.0, T2)); return; }
-        if self.lib.building(None) { texts.push(line("Searching\u{2026}".into(), F_BODY, y + 40.0, 22.0, T3)); return; }
+        if self.sq.is_empty() { self.text(line(format!("No {what} yet."), F_BODY, y + 40.0, 22.0, T2)); return; }
+        if self.lib.building(None) { self.text(line("Searching\u{2026}".into(), F_BODY, y + 40.0, 22.0, T3)); return; }
         let cx = x + w / 2.0;
         self.icon(&self.ic.search, cx - 18.0, y + 36.0, 36.0, 0x3a3a3a);
-        texts.push(line(format!("No {what} for \u{201c}{q}\u{201d}"), F_PANEL_TITLE, y + 84.0, 28.0, T1));
+        self.text(line(format!("No {what} for \u{201c}{q}\u{201d}"), F_PANEL_TITLE, y + 84.0, 28.0, T1));
         let tip = if q.contains(':') || q.contains('>') || q.contains('<') { "Check the spelling, or try removing a filter." } else { "Check the spelling, or try fewer words." };
-        texts.push(line(tip.into(), F_BODY, y + 114.0, 22.0, T3));
+        self.text(line(tip.into(), F_BODY, y + 114.0, 22.0, T3));
         // the other tabs' matches
         let mut other: Vec<String> = Vec::new();
         for (l, one, many) in [(List::Albums, "album", "albums"), (List::Artists, "artist", "artists"), (List::Tracks, "track", "tracks")] {
@@ -43,41 +43,41 @@ impl App {
         if !other.is_empty() {
             let last = other.pop().unwrap();
             let list = if other.is_empty() { last } else { format!("{} and {last}", other.join(", ")) };
-            texts.push(line(format!("Found {list} on the other tabs."), F_BODY, y + 140.0, 22.0, T2));
+            self.text(line(format!("Found {list} on the other tabs."), F_BODY, y + 140.0, 22.0, T2));
         }
     }
     /// A library with nothing in it yet (the first launch on a PC): where the music comes from — a folder to choose,
     /// the Windows Music folder in one click, or a folder dropped on the window; while the first scan runs, how far
     /// it has come.
-    unsafe fn welcome(&mut self, texts: &mut Vec<Text>, x: f32, y: f32, w: f32) {
+    unsafe fn welcome(&mut self, x: f32, y: f32, w: f32) {
         let cx = x + w / 2.0;
         let line = |me: &Self, s: &str, font: usize, top: f32, h: f32, color: u32| { let s = w16(s); let tw = me.text_w(&s, font).min(w); Text { s, font, r: (x, top, x + w, top + h), color, right: false, spacing: false }.centered(tw) };
         self.icon(&self.ic.note, cx - 22.0, y + 44.0, 44.0, 0x4a4a4a);
         if let Some(st) = self.scan_status() {
-            texts.push(line(self, "Adding your music\u{2026}", F_PANEL_TITLE, y + 104.0, 28.0, T1));
-            texts.push(line(self, &st, F_BODY, y + 136.0, 22.0, T2));
+            self.text(line(self, "Adding your music\u{2026}", F_PANEL_TITLE, y + 104.0, 28.0, T1));
+            self.text(line(self, &st, F_BODY, y + 136.0, 22.0, T2));
             return;
         }
-        texts.push(line(self, "Add your music", F_PANEL_TITLE, y + 104.0, 28.0, T1));
-        texts.push(line(self, "Choose the folder your music is in. Grovr finds every song inside it, in any format.", F_BODY, y + 136.0, 22.0, T2));
+        self.text(line(self, "Add your music", F_PANEL_TITLE, y + 104.0, 28.0, T1));
+        self.text(line(self, "Choose the folder your music is in. Grovr finds every song inside it, in any format.", F_BODY, y + 136.0, 22.0, T2));
         let music = crate::music_folder();
         let (l1, l2) = ("Choose folder\u{2026}", "Use my Music folder");
         let bw1 = self.text_w(&w16(l1), F_BODY) + 24.0;
         let bw2 = if music.is_some() { self.text_w(&w16(l2), F_BODY) + 24.0 + 12.0 } else { 0.0 };
         let bx = cx - (bw1 + bw2) / 2.0;
-        let x2 = self.button(texts, bx, y + 176.0, l1, Some(Click::AddFolder));
-        if music.is_some() { self.button(texts, x2 + 12.0, y + 176.0, l2, Some(Click::UseMusic)); }
-        texts.push(line(self, "You can also drop a folder onto this window.", F_SMALL, y + 222.0, 20.0, T3));
+        let x2 = self.button(bx, y + 176.0, l1, Some(Click::AddFolder));
+        if music.is_some() { self.button(x2 + 12.0, y + 176.0, l2, Some(Click::UseMusic)); }
+        self.text(line(self, "You can also drop a folder onto this window.", F_SMALL, y + 222.0, 20.0, T3));
     }
     /// Genres: the list on the left (the Artists tab's surface), the chosen genre's albums beside it under its name.
-    pub(crate) unsafe fn page_genres(&mut self, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn page_genres(&mut self) {
         let (cw, bottom, s) = (self.content_w(), self.h - BAR, self.s);
         let n = self.lib.count(List::Genres);
         if n == 0 {
             let why = if self.lib.v10 { "No genres: none of your files has a genre tag yet." } else { "Genres appear after the next library scan." };
             let t = w16(why);
             let tw = self.text_w(&t, F_BODY);
-            texts.push(Text { s: t, font: F_BODY, r: (PAD, TOP + GRID_TOP + 40.0, cw - PAD, TOP + GRID_TOP + 62.0), color: T2, right: false, spacing: false }.centered(tw));
+            self.text(Text { s: t, font: F_BODY, r: (PAD, TOP + GRID_TOP + 40.0, cw - PAD, TOP + GRID_TOP + 62.0), color: T2, right: false, spacing: false }.centered(tw));
             return;
         }
         let sel = self.gen_sel.filter(|&g| g < n).unwrap_or(0);
@@ -124,26 +124,25 @@ impl App {
             match gr.cover { Some(c) => self.small_cover(c, 14.0, y + 6.0, 22.0), None => { self.rrect(14.0, y + 6.0, 36.0, y + 28.0, 4.0, 0x262626, 255); } }
             let count = w16(&thousands(gr.n_albums));
             let cw_ = self.text_w(&count, F_SMALL);
-            texts.push(Text { s: count, font: F_SMALL, r: (LIST_W - 18.0 - cw_ - 4.0, y, LIST_W - 18.0, y + ROW_LIST), color: if on { T2 } else { T3 }, right: true, spacing: false });
-            texts.push(Text { s: w16(&gr.name), font: F_BODY, r: (46.0, y, LIST_W - 18.0 - cw_ - 10.0, y + ROW_LIST), color: T1, right: false, spacing: false });
+            self.text(Text { s: count, font: F_SMALL, r: (LIST_W - 18.0 - cw_ - 4.0, y, LIST_W - 18.0, y + ROW_LIST), color: if on { T2 } else { T3 }, right: true, spacing: false });
+            self.text(Text { s: w16(&gr.name), font: F_BODY, r: (46.0, y, LIST_W - 18.0 - cw_ - 10.0, y + ROW_LIST), color: T1, right: false, spacing: false });
         }
-        self.flush(texts);
         // the genre's name with play beside it, then what it holds; its albums below
         let gr = self.lib.genre(sel);
         let hy = pv.y(0) + 18.0;
         if pv.inside(hy, hy + 34.0) {
             let name = w16(&gr.name);
             let nw = self.text_w(&name, F_ARTIST).min(iw - 40.0);
-            texts.push(Text { s: name, font: F_ARTIST, r: (ix, hy, ix + nw + 2.0, hy + 34.0), color: T1, right: false, spacing: false });
+            self.text(Text { s: name, font: F_ARTIST, r: (ix, hy, ix + nw + 2.0, hy + 34.0), color: T1, right: false, spacing: false });
             // play (pause while one of the genre's tracks plays), centred on the name's capitals
             let iy = hy + 17.0 + self.cap_mid(F_ARTIST) - 9.0;
             self.page_icon(if self.playing && self.genre_here(sel) { &self.ic.pause_fill } else { &self.ic.play_fill }, ix + nw + 12.0, iy, 18.0, ICON_STRONG);
             self.hit((ix + nw + 9.0, iy - 3.0, 24.0, 24.0), Click::GenrePlay(sel));
         }
         if pv.inside(hy + 36.0, hy + 56.0) {
-            texts.push(Text { s: w16(&format!("{} album{} \u{00b7} {} track{}", thousands(gr.n_albums), if gr.n_albums == 1 { "" } else { "s" }, thousands(gr.n_tracks), if gr.n_tracks == 1 { "" } else { "s" })), font: F_BODY, r: (ix, hy + 36.0, ix + iw, hy + 56.0), color: T2, right: false, spacing: false });
+            self.text(Text { s: w16(&format!("{} album{} \u{00b7} {} track{}", thousands(gr.n_albums), if gr.n_albums == 1 { "" } else { "s" }, thousands(gr.n_tracks), if gr.n_tracks == 1 { "" } else { "s" })), font: F_BODY, r: (ix, hy + 36.0, ix + iw, hy + 56.0), color: T2, right: false, spacing: false });
         }
-        self.draw_grid(&g, pv, Sub::ArtistYear, texts);
+        self.draw_grid(&g, pv, Sub::ArtistYear);
     }
     pub(crate) fn view(&self, region: Region, top: f32, bottom: f32) -> View { View { top, bottom, pos: self.pos[region as usize], s: self.s } }
     /// First and last (exclusive) row of a uniform list in view: rows `step` apart starting at content position y0.
@@ -182,7 +181,7 @@ impl App {
         if std::env::var("RT_PERF").is_ok() { eprintln!("hold album {al}: was on px row {want}, placed on {} (pos {})", land(pos.max(0)), pos.max(0)); }
     }
 
-    pub(crate) unsafe fn page_albums(&mut self, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn page_albums(&mut self) {
         let (cw, bottom) = (self.content_w(), self.h - BAR);
         let g = self.grid(List::Albums, PAD, self.fx(GRID_TOP), cw - 2.0 * PAD, TILE_MIN, GAP_X, GAP_Y, self.open);
         if self.tab == 0 { self.hold_tile(&g, List::Albums, Region::Main, TOP); }
@@ -196,10 +195,10 @@ impl App {
         self.scroller(Region::Main, 0.0, TOP, cw, bottom - TOP, g.bottom + self.fx(40.0));
         if p0 != self.pos[Region::Main as usize] && std::env::var("RT_PERF").is_ok() { eprintln!("scroll clamped {p0} -> {}", self.pos[Region::Main as usize]); }
         let v = self.view(Region::Main, TOP, bottom);
-        self.draw_grid(&g, v, Sub::ArtistYear, texts);
+        self.draw_grid(&g, v, Sub::ArtistYear);
         // testing: RT_HITDUMP prints where each visible cover is (album, x, y in DIPs)
         if std::env::var("RT_HITDUMP").is_ok() { let t: Vec<String> = self.page_hits.iter().chain(self.hits.iter()).filter_map(|(r, c)| match c { Click::Tile(a, _) => Some(format!("{a}@{:.0},{:.0}", r.0, r.1)), _ => None }).collect(); eprintln!("tiles {}", t.join(" ")); }
-        if g.n == 0 { self.empty(texts, PAD, TOP + GRID_TOP, cw - 2.0 * PAD, "albums"); }
+        if g.n == 0 { self.empty(PAD, TOP + GRID_TOP, cw - 2.0 * PAD, "albums"); }
     }
 
     // ---------- tables: columns that line up; the column names as small spaced caps (the tabs' voice), nothing else
@@ -213,14 +212,14 @@ impl App {
         spec.iter().map(|&(w, is_flex, right)| { let w = if is_flex { flex * w / share } else { w }; let c = (x, w, right); x += w + 18.0; c }).collect()
     }
     /// The header row: the column names.
-    pub(crate) unsafe fn table_header(&mut self, cols: &[(f32, f32, bool)], labels: &[&str], _x0: f32, _x1: f32, y: f32, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn table_header(&mut self, cols: &[(f32, f32, bool)], labels: &[&str], _x0: f32, _x1: f32, y: f32) {
         for (&(x, w, right), l) in cols.iter().zip(labels) {
-            texts.push(Text { s: w16(&l.to_uppercase()), font: F_CAPS, r: (x, y, x + w + 4.0, y + 30.0), color: T3, right, spacing: true });
+            self.text(Text { s: w16(&l.to_uppercase()), font: F_CAPS, r: (x, y, x + w + 4.0, y + 30.0), color: T3, right, spacing: true });
         }
     }
     /// One row: the playing one on the selection tone; cells in their columns. The row is cut by the list's edges (it
     /// slides under the header), never reshaped there.
-    pub(crate) unsafe fn table_row(&mut self, cols: &[(f32, f32, bool)], x0: f32, x1: f32, y: f32, top: f32, bottom: f32, sel: bool, on: bool, cells: Vec<(Vec<u16>, u32)>, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn table_row(&mut self, cols: &[(f32, f32, bool)], x0: f32, x1: f32, y: f32, top: f32, bottom: f32, sel: bool, on: bool, cells: Vec<(Vec<u16>, u32)>) {
         if y + ROW_TRK > top && y < bottom {
             if sel { self.rrect_in(x0 - 30.0, y, x1 + 12.0, y + ROW_TRK, 5.0, 0xffffff, SEL_A, top, bottom); }
             if on { self.page_icon_in(&self.ic.speaker_fill, x0 - 25.0, y + (ROW_TRK - 14.0) / 2.0, 14.0, T1, top, bottom); }
@@ -229,13 +228,13 @@ impl App {
         for (k, (&(x, w, right), (s, c))) in cols.iter().zip(cells).enumerate() {
             // on the Tracks page, a search's words marked in the title, artist and album
             if self.tab == 3 && k < 3 && !right { self.mark_text(&s, F_BODY, (x, y, x + w, y + ROW_TRK), top, bottom); }
-            texts.push(Text { s, font: F_BODY, r: (x, y, x + w, y + ROW_TRK), color: c, right, spacing: false });
+            self.text(Text { s, font: F_BODY, r: (x, y, x + w, y + ROW_TRK), color: c, right, spacing: false });
         }
     }
 
     // ---------- Folders: the library's real folder tree as an Explorer list — this folder's folders, then its files
 
-    pub(crate) unsafe fn page_folders(&mut self, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn page_folders(&mut self) {
         let (cw, bottom) = (self.content_w(), self.h - BAR);
         let f = self.folder;
         let fr = self.lib.folder(f);
@@ -246,6 +245,8 @@ impl App {
         if let Some(r) = self.goto_row.take() { self.jump(Region::Main, r.min(n.saturating_sub(1)) as Fx * step); }
         self.scroller(Region::Main, 0.0, rows_top, cw, bottom - rows_top, n as Fx * step + self.fx(40.0));
         let v = self.view(Region::Main, rows_top, bottom);
+        // the rows slide under the path and header: their text is cut at its edge
+        let page_clip = self.text_clip.replace((rows_top, bottom));
         let (x0, x1) = (TABLE_L, cw - TABLE_R);
         // Name (with a small mark: a folder, or a note for a track) · what's inside / the artist · time · format
         // a folder of only folders: what's inside sits right beside the names; otherwise the files' columns
@@ -267,7 +268,7 @@ impl App {
                     (k, n) => format!("{} folder{} · {} tracks", thousands(k), if k == 1 { "" } else { "s" }, thousands(n)),
                 };
                 let cells = vec![(w16(&sub.name), T1), (w16(&what), T3), (Vec::new(), T2), (Vec::new(), T2)];
-                self.table_row(&cols, x0, x1, y, rows_top, bottom, false, false, cells, texts);
+                self.table_row(&cols, x0, x1, y, rows_top, bottom, false, false, cells);
                 marks.push((true, mark_x, y));
             }
         }
@@ -282,7 +283,7 @@ impl App {
                 let stem = name.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or(name);
                 let cells = vec![(w16(&stem), T1), (w16(&tr.artist), T2), (w16(&fmt_time(tr.secs)), T2), (w16(&tr.format), T2)];
                 let sel = self.selected.contains(&t);
-                self.table_row(&cols, x0, x1, y, rows_top, bottom, sel, t == cur, cells, texts);
+                self.table_row(&cols, x0, x1, y, rows_top, bottom, sel, t == cur, cells);
                 marks.push((false, mark_x, y));
             }
         }
@@ -290,10 +291,9 @@ impl App {
         for (folder, x, y) in marks {
             if y + ROW_TRK > rows_top && y < bottom { self.page_icon_in(if folder { &self.ic.folder } else { &self.ic.note }, x, y + 7.0, 18.0, T3, rows_top, bottom); }
         }
-        if n == 0 { texts.push(Text { s: w16("This folder is empty."), font: F_BODY, r: (x0, rows_top + 6.0, x1, rows_top + 28.0), color: T2, right: false, spacing: false }); }
+        if n == 0 { self.text(Text { s: w16("This folder is empty."), font: F_BODY, r: (x0, rows_top + 6.0, x1, rows_top + 28.0), color: T2, right: false, spacing: false }); }
         // the rows slide under the path and header; those are drawn over them
-        self.text_clip = Some((rows_top, bottom));
-        self.flush(texts);
+        self.text_clip = page_clip;
         // the path: each folder above a link, this folder last and brighter
         let mut path = Vec::new();
         let mut p = fr.parent;
@@ -304,20 +304,20 @@ impl App {
         for id in path {
             let name = w16(&self.lib.folder(id).name);
             let w = self.text_w(&name, F_BODY);
-            texts.push(Text { s: name, font: F_BODY, r: (x, cy, x + w + 2.0, cy + 24.0), color: T2, right: false, spacing: false });
+            self.text(Text { s: name, font: F_BODY, r: (x, cy, x + w + 2.0, cy + 24.0), color: T2, right: false, spacing: false });
             self.hit((x - 4.0, cy, w + 8.0, 24.0), Click::Folder(id));
             x += w + 9.0;
-            texts.push(Text { s: w16("›"), font: F_BODY, r: (x, cy, x + 10.0, cy + 24.0), color: T3, right: false, spacing: false });
+            self.text(Text { s: w16("›"), font: F_BODY, r: (x, cy, x + 10.0, cy + 24.0), color: T3, right: false, spacing: false });
             x += 17.0;
         }
-        texts.push(Text { s: w16(&fr.name), font: F_BAR_TITLE, r: (x, cy, x1, cy + 24.0), color: T1, right: false, spacing: false });
+        self.text(Text { s: w16(&fr.name), font: F_BAR_TITLE, r: (x, cy, x1, cy + 24.0), color: T1, right: false, spacing: false });
         let labels: &[&str] = if nt == 0 { &["Name", "Contents"] } else { &["Name", "Artist", "Time", "Format"] };
-        self.table_header(&cols, labels, x0, x1, TOP + 40.0, texts);
+        self.table_header(&cols, labels, x0, x1, TOP + 40.0);
     }
 
     // ---------- Tracks: the whole library as one table (title, artist, album, time, format)
 
-    pub(crate) unsafe fn page_tracks(&mut self, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn page_tracks(&mut self) {
         let (cw, bottom) = (self.content_w(), self.h - BAR);
         let head = TOP + 8.0;
         let rows_top = TRK_HEAD;
@@ -326,6 +326,8 @@ impl App {
         if let Some(r) = self.goto_row.take() { self.jump(Region::Main, r.min(n.saturating_sub(1)) as Fx * step); }
         self.scroller(Region::Main, 0.0, rows_top, cw, bottom - rows_top, n as Fx * step + self.fx(40.0));
         let v = self.view(Region::Main, rows_top, bottom);
+        // the rows slide under the header: their text is cut at its edge
+        let page_clip = self.text_clip.replace((rows_top, bottom));
         let (x0, x1) = (TABLE_L, cw - TABLE_R);
         let cols = Self::columns(x0, x1, &[(2.0, true, false), (1.2, true, false), (1.5, true, false), (48.0, false, true), (64.0, false, false)]);
         let (first, last) = self.rows_visible(&v, 0, step, n);
@@ -338,18 +340,17 @@ impl App {
             let album = self.lib.album(tr.album).title.clone();
             let cells = vec![(w16(&tr.title), T1), (w16(&tr.artist), T2), (w16(&album), T2), (w16(&fmt_time(tr.secs)), T2), (w16(&tr.format), T2)];
             let sel = self.selected.contains(&t);
-            self.table_row(&cols, x0, x1, y, rows_top, bottom, sel, t == cur, cells, texts);
+            self.table_row(&cols, x0, x1, y, rows_top, bottom, sel, t == cur, cells);
         }
-        if n == 0 { self.empty(texts, x0, rows_top + 4.0, x1 - x0, "tracks"); }
+        if n == 0 { self.empty(x0, rows_top + 4.0, x1 - x0, "tracks"); }
         // the rows slide under the header (their text cut at its edge); the header is drawn over them
-        self.text_clip = Some((rows_top, bottom));
-        self.flush(texts);
-        self.table_header(&cols, &["Title", "Artist", "Album", "Time", "Format"], x0, x1, head + 2.0, texts);
+        self.text_clip = page_clip;
+        self.table_header(&cols, &["Title", "Artist", "Album", "Time", "Format"], x0, x1, head + 2.0);
     }
 
     // ---------- Artists: a list on its own darker surface, the selected artist's page beside it
 
-    pub(crate) unsafe fn page_artists(&mut self, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn page_artists(&mut self) {
         let (cw, bottom) = (self.content_w(), self.h - BAR);
         let n = self.lib.count(List::Artists);
         // the selected artist: chosen, else the one playing, else the first
@@ -412,13 +413,13 @@ impl App {
             self.artist_ring(25.0, y + 17.0, 11.0, false, on);
             let count = w16(&thousands(ar.n_albums));
             let cw_ = self.text_w(&count, F_SMALL);
-            texts.push(Text { s: count, font: F_SMALL, r: (LIST_W - 18.0 - cw_ - 4.0, y, LIST_W - 18.0, y + ROW_LIST), color: if on { T2 } else { T3 }, right: true, spacing: false });
+            self.text(Text { s: count, font: F_SMALL, r: (LIST_W - 18.0 - cw_ - 4.0, y, LIST_W - 18.0, y + ROW_LIST), color: if on { T2 } else { T3 }, right: true, spacing: false });
             let nr = (46.0, y, LIST_W - 18.0 - cw_ - 10.0, y + ROW_LIST);
             self.mark_text(&w16(&ar.name), F_BODY, nr, TOP, bottom);
-            texts.push(Text { s: w16(&ar.name), font: F_BODY, r: nr, color: T1, right: false, spacing: false });
+            self.text(Text { s: w16(&ar.name), font: F_BODY, r: nr, color: T1, right: false, spacing: false });
         }
-        let (Some(sel), Some(g)) = (sel, page) else { self.empty(texts, LIST_W + PAD, TOP + GRID_TOP, cw - LIST_W - 2.0 * PAD, "artists"); return };
-        self.artist_page(sel, g, cw, bottom, texts);
+        let (Some(sel), Some(g)) = (sel, page) else { self.empty(LIST_W + PAD, TOP + GRID_TOP, cw - LIST_W - 2.0 * PAD, "artists"); return };
+        self.artist_page(sel, g, cw, bottom);
     }
 
     /// The artist page's layout: its album grid, and its scrolling area (clamped, a just-opened panel brought into view).
@@ -434,7 +435,7 @@ impl App {
         g
     }
 
-    unsafe fn artist_page(&mut self, sel: u64, g: grid::Grid, cw: f32, bottom: f32, texts: &mut Vec<Text>) {
+    unsafe fn artist_page(&mut self, sel: u64, g: grid::Grid, cw: f32, bottom: f32) {
         let s = self.s;
         let x0 = LIST_W;
         let dw = cw - LIST_W;
@@ -501,28 +502,27 @@ impl App {
             self.artist_ring(ix + pic / 2.0, py + pic / 2.0, pic / 2.0, true, true);
         }
         // the name large, the stats, two lines of bio, then Play all and Shuffle: one block beside the picture
-        if v.inside(by, by + 40.0) { texts.push(Text { s: name, font: F_HERO, r: (tx - 1.0, by, tx + nw + 2.0, by + 40.0), color: T1, right: false, spacing: false }); }
+        if v.inside(by, by + 40.0) { self.text(Text { s: name, font: F_HERO, r: (tx - 1.0, by, tx + nw + 2.0, by + 40.0), color: T1, right: false, spacing: false }); }
         // what the grid below doesn't already say: how many songs, how long, which years
         let sy = by + 42.0;
-        if v.inside(sy, sy + 20.0) { texts.push(Text { s: stats, font: F_BODY, r: (tx, sy, tx + tw, sy + 20.0), color: 0xb8b8b8, right: false, spacing: false }); }
+        if v.inside(sy, sy + 20.0) { self.text(Text { s: stats, font: F_BODY, r: (tx, sy, tx + tw, sy + 20.0), color: 0xb8b8b8, right: false, spacing: false }); }
         let mut ny = sy + 20.0;
         if has_bio {
-            if v.inside(ny + 8.0, ny + 47.0) { texts.push(Text { s: bio, font: F_BIO, r: (tx, ny + 8.0, tx + tw, ny + 47.0), color: 0xcccccc, right: false, spacing: false }); }
+            if v.inside(ny + 8.0, ny + 47.0) { self.text(Text { s: bio, font: F_BIO, r: (tx, ny + 8.0, tx + tw, ny + 47.0), color: 0xcccccc, right: false, spacing: false }); }
             ny += 47.0;
         }
         let bt = ny + 14.0;
         if v.inside(bt - 4.0, bt + 32.0) {
-            self.flush(texts); // the buttons' faces go under their labels
-            let x = self.gloss_button(texts, tx, bt, "Play all", true, Click::ArtistPlay(sel));
-            self.gloss_button(texts, x + 10.0, bt, "Shuffle", false, Click::ArtistShuffle(sel));
+            let x = self.gloss_button(tx, bt, "Play all", true, Click::ArtistPlay(sel));
+            self.gloss_button(x + 10.0, bt, "Shuffle", false, Click::ArtistShuffle(sel));
         }
         // the albums, by year; clicking one opens its panel below its row
-        self.draw_grid(&g, v, Sub::Year, texts);
+        self.draw_grid(&g, v, Sub::Year);
     }
 
     /// A glossy button, the 2005 kind: a pill lit from above (its upper half brighter, a hard step at the middle, a
     /// bright line along its top edge), a soft shadow under it. Light (the main action) or dark. Returns its right edge.
-    unsafe fn gloss_button(&mut self, texts: &mut Vec<Text>, x: f32, y: f32, label: &str, light: bool, click: Click) -> f32 {
+    unsafe fn gloss_button(&mut self, x: f32, y: f32, label: &str, light: bool, click: Click) -> f32 {
         let s = self.s;
         let (h, ic) = (28.0, 11.0);
         let t = w16(label);
@@ -551,7 +551,7 @@ impl App {
         let icon = if light { &self.ic.play_fill } else { &self.ic.shuffle };
         self.icon(icon, x + 16.0, y + (h - ic) / 2.0, ic, fg);
         let tw = self.text_w(&t, F_SEMI);
-        texts.push(Text { s: t, font: F_SEMI, r: (x + 16.0 + ic + 8.0, y, x + 16.0 + ic + 8.0 + tw + 2.0, y + h - 1.0), color: fg, right: false, spacing: false });
+        self.text(Text { s: t, font: F_SEMI, r: (x + 16.0 + ic + 8.0, y, x + 16.0 + ic + 8.0 + tw + 2.0, y + h - 1.0), color: fg, right: false, spacing: false });
         self.hit((x, y, w, h), click);
         x + w
     }

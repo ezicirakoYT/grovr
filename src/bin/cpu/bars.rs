@@ -54,7 +54,7 @@ impl App {
     /// Just the play bar: what changes while music plays (redrawn alone 4× a second).
     pub(crate) unsafe fn render_bar(&mut self) {
         let bar_top = self.h - BAR;
-        self.cuts.retain(|(r, _)| r.1 < bar_top); // the bar's own cut lines are noted again as it draws them
+        self.cuts.borrow_mut().retain(|(r, _)| r.1 < bar_top); // the bar's own cut lines are noted again as it draws them
         if IsIconic(self.hwnd).as_bool() { return; }
         let t0 = Instant::now();
         let s = self.s;
@@ -139,7 +139,7 @@ impl App {
         // after a gap, then rests again); one that fits stays put
         if self.marquee.0 != cur { self.marquee = (cur, Instant::now()); }
         let el = self.marquee.1.elapsed().as_secs_f32();
-        let mut texts = Vec::new();
+        self.text_direct.set(true); // the bar's lines drawn straight with DirectWrite, as it redraws alone (the sliding ones cached)
         let mut sliding = false;
         // an empty library (a first launch): no title, no times — nothing is loaded
         let nothing = self.lib.n_tracks == 0;
@@ -149,7 +149,7 @@ impl App {
             let tw = self.text_w(&w, font);
             let room = bx.2 - bx.0;
             if tw <= room || room < 40.0 {
-                texts.push(Text { s: w, font, r: (bx.0, bx.1, bx.2, bx.3), color, right: false, spacing: false });
+                self.text(Text { s: w, font, r: (bx.0, bx.1, bx.2, bx.3), color, right: false, spacing: false });
                 continue;
             }
             sliding = true;
@@ -161,13 +161,11 @@ impl App {
             // whole device pixels, so the line's cached image is reused as it moves
             let off = (((t - REST).max(0.0) * SPEED * s).round()) / s;
             self.text_clip_x = Some((bx.0, bx.2));
-            let mut one = vec![
-                Text { s: w.clone(), font, r: (bx.0 - off, bx.1, bx.0 - off + tw + 8.0, bx.3), color, right: false, spacing: false },
-                Text { s: w, font, r: (bx.0 - off + period, bx.1, bx.0 - off + period + tw + 8.0, bx.3), color, right: false, spacing: false },
-            ];
             let clip = self.text_clip.take();
-            self.draw_texts_cached(&one);
-            one.clear();
+            self.text_direct.set(false);
+            self.text(Text { s: w.clone(), font, r: (bx.0 - off, bx.1, bx.0 - off + tw + 8.0, bx.3), color, right: false, spacing: false });
+            self.text(Text { s: w, font, r: (bx.0 - off + period, bx.1, bx.0 - off + period + tw + 8.0, bx.3), color, right: false, spacing: false });
+            self.text_direct.set(true);
             self.text_clip = clip;
             self.text_clip_x = None;
         }
@@ -175,10 +173,11 @@ impl App {
         if sliding { SetTimer(self.hwnd, 10, 33, None); } else { let _ = KillTimer(self.hwnd, 10); }
         if !nothing {
             let (x0, x1, y) = b.time;
-            texts.push(Text { s: w16(&format!("{} / {}", fmt_time(self.pos_s), fmt_time(len))), font: F_BODY, r: (x0, y - 11.0, x1, y + 11.0), color: T2, right: true, spacing: false });
+            self.text(Text { s: w16(&format!("{} / {}", fmt_time(self.pos_s), fmt_time(len))), font: F_BODY, r: (x0, y - 11.0, x1, y + 11.0), color: T2, right: true, spacing: false });
         }
-        if self.repeat == 2 { texts.push(Text { s: w16("1"), font: F_BADGE, r: (b.rep.0 + 15.0, b.rep.1 - 16.0, b.rep.0 + 25.0, b.rep.1 - 4.0), color: T1, right: false, spacing: false }); }
-        self.draw_texts(&texts);
+        if self.repeat == 2 { self.text(Text { s: w16("1"), font: F_BADGE, r: (b.rep.0 + 15.0, b.rep.1 - 16.0, b.rep.0 + 25.0, b.rep.1 - 4.0), color: T1, right: false, spacing: false }); }
+        self.text_direct.set(false);
+        self.flush();
         self.bar_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 
@@ -255,7 +254,7 @@ impl App {
     /// "Sort  Artist ⌄" as one block (none on pages without a sort).
     pub(crate) fn sort_w(&self) -> f32 { if self.has_sort() { self.head_w.1 + 6.0 + self.head_w.2 + 6.0 + 10.0 } else { 0.0 } }
 
-    pub(crate) unsafe fn draw_top(&mut self, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn draw_top(&mut self) {
         let (w, h, s) = (self.w, self.h, self.s);
         let cw = self.canvas.w as f32;
         let (sl, sr, show_count) = self.search_box();
@@ -289,24 +288,24 @@ impl App {
             }
             if let Some(p) = pb.finish() { pm.stroke_path(&p, &paint(gc, true), &st, sc, None); }
         }
-        self.draw_search(Some(texts));
+        self.draw_search(false);
         for k in 0..TABS.len() {
             let on = TABS[k].0 == self.tab;
             let (a, b) = self.tab_x[k];
-            texts.push(Text { s: self.tab_label(k), font: F_TAB, r: (a + 10.0, 0.0, b + 10.0, TOP), color: if on { T1 } else { T3 }, right: false, spacing: true });
+            self.text(Text { s: self.tab_label(k), font: F_TAB, r: (a + 10.0, 0.0, b + 10.0, TOP), color: if on { T1 } else { T3 }, right: false, spacing: true });
         }
         // the page's count after the tabs, the sort control before shuffle (and the measuring readout between them)
         let count_r = tabs_end + 24.0 + self.head_w.0;
         if let (true, Some(c)) = (show_count, self.count_label()) {
-            texts.push(Text { s: w16(&c), font: F_SMALL, r: (tabs_end + 22.0, 0.0, count_r + 4.0, TOP), color: if self.goto.is_some() { T1 } else { T2 }, right: false, spacing: false });
+            self.text(Text { s: w16(&c), font: F_SMALL, r: (tabs_end + 22.0, 0.0, count_r + 4.0, TOP), color: if self.goto.is_some() { T1 } else { T2 }, right: false, spacing: false });
             if self.goto.is_some() { self.rect(count_r + 6.0, TY - 7.0, count_r + 7.0, TY + 7.0, T1); } // its caret
         }
         let sort_l = sort_r - self.sort_w();
-        if let Some(st) = &self.stats { texts.push(Text { s: st.clone(), font: F_SMALL, r: (if show_count { count_r + 20.0 } else { tabs_end + 22.0 }, 0.0, sort_l - 16.0, TOP), color: 0x5a5a5a, right: false, spacing: false }); }
+        if let Some(st) = &self.stats { self.text(Text { s: st.clone(), font: F_SMALL, r: (if show_count { count_r + 20.0 } else { tabs_end + 22.0 }, 0.0, sort_l - 16.0, TOP), color: 0x5a5a5a, right: false, spacing: false }); }
         if self.has_sort() {
             let art_r = sort_r - 16.0;
-            texts.push(Text { s: w16(SORTS[self.sort]), font: F_SMALL, r: (art_r - self.head_w.2 - 4.0, 0.0, art_r, TOP), color: T2, right: true, spacing: false });
-            texts.push(Text { s: w16("Sort"), font: F_SMALL, r: (sort_l - 4.0, 0.0, sort_l + self.head_w.1, TOP), color: T3, right: true, spacing: false });
+            self.text(Text { s: w16(SORTS[self.sort]), font: F_SMALL, r: (art_r - self.head_w.2 - 4.0, 0.0, art_r, TOP), color: T2, right: true, spacing: false });
+            self.text(Text { s: w16("Sort"), font: F_SMALL, r: (sort_l - 4.0, 0.0, sort_l + self.head_w.1, TOP), color: T3, right: true, spacing: false });
         }
         // what the pointer can do up here (the rest of the bar drags the window)
         self.hit((0.0, 0.0, w, TOP), Click::Block);

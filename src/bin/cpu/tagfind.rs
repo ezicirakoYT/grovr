@@ -227,7 +227,7 @@ impl App {
         }
     }
 
-    pub(crate) unsafe fn draw_tagf(&mut self, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn draw_tagf(&mut self) {
         let (l, t, r, b) = self.card_box(900.0, 660.0);
         let plan = self.tagf_plan();
         let Some(f) = &self.tag_find else { return };
@@ -238,14 +238,14 @@ impl App {
         let (rels, busy, failed) = { let s = f.search.lock().unwrap(); (s.rels.iter().take(4).cloned().collect::<Vec<_>>(), s.busy > 0, s.failed.clone()) };
         let loading = sel.is_some() && plan.is_none() && f.detail.lock().unwrap().as_ref().map_or(true, |d| Some(&d.0) != sel.as_ref());
         let detail_failed = sel.is_some() && f.detail.lock().unwrap().as_ref().is_some_and(|d| Some(&d.0) == sel.as_ref() && d.1.is_none());
-        self.card_frame(texts, (l, t, r, b), "Find tags", &sub, saving.is_none().then_some(Click::TagfCancel));
+        self.card_frame((l, t, r, b), "Find tags", &sub, saving.is_none().then_some(Click::TagfCancel));
         // the search box and its button
         let fy = t + 80.0;
         let bx = r - 28.0 - self.button_w("Search", false);
         let q = self.tag_find.as_mut().map(|f| std::mem::take(&mut f.query)).unwrap_or_default();
-        self.line_box(texts, &q, l + 28.0, fy, bx - 10.0);
+        self.line_box(&q, l + 28.0, fy, bx - 10.0);
         if let Some(f) = &mut self.tag_find { f.query = q; }
-        self.card_button(texts, bx, fy, "Search", false, saving.is_none(), Click::TagfSearch);
+        self.card_button(bx, fy, "Search", false, saving.is_none(), Click::TagfSearch);
         // the releases found, the best four
         let (cy, gap) = (t + 126.0, 10.0);
         let cw = ((r - l - 56.0 - 3.0 * gap) / 4.0).floor();
@@ -254,18 +254,18 @@ impl App {
             let on = sel.as_ref() == Some(&(rel.src, rel.id.clone()));
             if on { self.rrect(x - 2.0, cy - 2.0, x + cw + 2.0, cy + 48.0, 7.0, 0xdedede, 255); }
             self.rrect(x, cy, x + cw, cy + 46.0, 6.0, 0x262626, 255);
-            texts.push(Text { s: w16(&rel.title), font: F_BODY, r: (x + 12.0, cy + 5.0, x + cw - 10.0, cy + 24.0), color: T1, right: false, spacing: false });
+            self.text(Text { s: w16(&rel.title), font: F_BODY, r: (x + 12.0, cy + 5.0, x + cw - 10.0, cy + 24.0), color: T1, right: false, spacing: false });
             let info = [rel.year.clone(), if rel.n > 0 { format!("{} tracks", rel.n) } else { String::new() }, rel.src.to_string()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" \u{00b7} ");
-            texts.push(Text { s: w16(&info), font: F_SMALL12, r: (x + 12.0, cy + 24.0, x + cw - 10.0, cy + 42.0), color: T3, right: false, spacing: false });
+            self.text(Text { s: w16(&info), font: F_SMALL12, r: (x + 12.0, cy + 24.0, x + cw - 10.0, cy + 42.0), color: T3, right: false, spacing: false });
             if saving.is_none() { self.hit((x, cy, cw, 46.0), Click::TagfRel(i as u8)); }
         }
         if rels.is_empty() {
             let why = if busy { "Searching\u{2026}" } else if failed.len() == SOURCES.len() { "Couldn't reach MusicBrainz, iTunes or Deezer. Check the connection and search again." } else { "No releases found. Try fewer words, or just the album's name." };
-            texts.push(Text { s: w16(why), font: F_BODY, r: (l + 28.0, cy, r - 28.0, cy + 46.0), color: T2, right: false, spacing: false });
+            self.text(Text { s: w16(why), font: F_BODY, r: (l + 28.0, cy, r - 28.0, cy + 46.0), color: T2, right: false, spacing: false });
         }
         // which kinds of tag change
         let mut x = l + 28.0;
-        for (i, name) in FIELDS.iter().enumerate() { x += self.card_tick(texts, x, t + 190.0, name, fields[i], saving.is_none().then_some(Click::TagfField(i as u8))) + 22.0; }
+        for (i, name) in FIELDS.iter().enumerate() { x += self.card_tick(x, t + 190.0, name, fields[i], saving.is_none().then_some(Click::TagfField(i as u8))) + 22.0; }
         // the changes: album-wide ones once, the rest song by song
         let (top, bottom) = (t + 232.0, b - 28.0 - 32.0 - 16.0);
         let Some(f) = &self.tag_find else { return };
@@ -276,18 +276,18 @@ impl App {
         let first = self.tag_find.as_ref().map_or(0, |f| f.first);
         let (c1, c2) = (l + 28.0 + 190.0, l + 28.0 + 190.0 + (r - l - 56.0 - 190.0) / 2.0);
         for (s, x0, x1) in [("Song", l + 28.0, c1 - 10.0), ("Now", c1, c2 - 10.0), ("Becomes", c2, r - 28.0)] {
-            texts.push(Text { s: w16(s), font: F_SMALL12, r: (x0, top, x1, top + ROW), color: T3, right: false, spacing: false });
+            self.text(Text { s: w16(s), font: F_SMALL12, r: (x0, top, x1, top + ROW), color: T3, right: false, spacing: false });
         }
         self.rect(l + 28.0, top + ROW - 1.0, r - 28.0, top + ROW, 0x2a2a2a);
         if lines.is_empty() {
             let why = if loading { "Loading the release's tracks\u{2026}" } else if detail_failed { "Couldn't load this release's tracks. Choose another, or search again." } else if plan.is_some() { "Nothing to change: the tags already match this release." } else { "" };
-            texts.push(Text { s: w16(why), font: F_BODY, r: (l + 28.0, top + ROW + 8.0, r - 28.0, top + 2.0 * ROW + 8.0), color: T2, right: false, spacing: false });
+            self.text(Text { s: w16(why), font: F_BODY, r: (l + 28.0, top + ROW + 8.0, r - 28.0, top + 2.0 * ROW + 8.0), color: T2, right: false, spacing: false });
         }
         for (k, (song, old, new)) in lines.iter().skip(first).take(per).enumerate() {
             let y = top + ROW + k as f32 * ROW;
-            texts.push(Text { s: w16(song), font: F_SMALL12, r: (l + 28.0, y, c1 - 10.0, y + ROW), color: T2, right: false, spacing: false });
-            texts.push(Text { s: w16(old), font: F_BODY, r: (c1, y, c2 - 10.0, y + ROW), color: T3, right: false, spacing: false });
-            texts.push(Text { s: w16(new), font: F_BODY, r: (c2, y, r - 28.0, y + ROW), color: 0xe0c48c, right: false, spacing: false });
+            self.text(Text { s: w16(song), font: F_SMALL12, r: (l + 28.0, y, c1 - 10.0, y + ROW), color: T2, right: false, spacing: false });
+            self.text(Text { s: w16(old), font: F_BODY, r: (c1, y, c2 - 10.0, y + ROW), color: T3, right: false, spacing: false });
+            self.text(Text { s: w16(new), font: F_BODY, r: (c2, y, r - 28.0, y + ROW), color: 0xe0c48c, right: false, spacing: false });
         }
         if lines.len() > per {
             let (h, y) = ((bottom - top - ROW) * per as f32 / lines.len() as f32, top + ROW + (bottom - top - ROW) * first as f32 / lines.len() as f32);
@@ -309,9 +309,9 @@ impl App {
         };
         let ax = r - 28.0 - self.button_w("Apply changes", true);
         let cx = ax - 10.0 - self.button_w("Cancel", false);
-        self.card_button(texts, ax, by, "Apply changes", true, nch > 0 && saving.is_none(), Click::TagfApply);
-        self.card_button(texts, cx, by, "Cancel", false, saving.is_none(), Click::TagfCancel);
-        texts.push(Text { s: w16(&msg), font: F_SMALL12, r: (l + 28.0, by, cx - 16.0, by + 32.0), color: T2, right: false, spacing: false });
+        self.card_button(ax, by, "Apply changes", true, nch > 0 && saving.is_none(), Click::TagfApply);
+        self.card_button(cx, by, "Cancel", false, saving.is_none(), Click::TagfCancel);
+        self.text(Text { s: w16(&msg), font: F_SMALL12, r: (l + 28.0, by, cx - 16.0, by + 32.0), color: T2, right: false, spacing: false });
     }
 }
 

@@ -63,25 +63,25 @@ impl App {
         std::mem::swap(&mut self.canvas, &mut sw.canvas);
         let (w0, h0, s0) = (self.w, self.h, self.s);
         let hits0 = std::mem::take(&mut self.hits);
-        let cuts0 = std::mem::take(&mut self.cuts); // the settings' lines aren't the window's
+        let cuts0 = self.cuts.take(); // the settings' lines aren't the window's
         let (strip0, clip0, paging0) = (self.strip.take(), self.text_clip.take(), self.paging);
         self.paging = false;
         self.s = sw.s;
         self.w = self.canvas.w as f32 / sw.s;
         self.h = self.canvas.h as f32 / sw.s;
-        if sw.s != s0 { let _ = self.scratch.target.SetPixelsPerDip(sw.s); }
+        if sw.s != s0 { let _ = self.scratch.borrow().target.SetPixelsPerDip(sw.s); }
         let pm_full = (self.canvas.w, self.canvas.h);
         if let Some(r) = ts::Rect::from_ltrb(0.0, 0.0, pm_full.0 as f32, pm_full.1 as f32) { self.pm().fill_rect(r, &paint(PAGE, false), ts::Transform::identity(), None); }
-        let mut texts = Vec::new();
-        let bottom = self.settings_view(&mut texts, sw.page, sw.scroll);
-        if self.drop.as_ref().is_some_and(|d| d.settings) { self.draw_drop(&mut texts); self.flush(&mut texts); }
+        let bottom = self.settings_view(sw.page, sw.scroll);
+        if self.drop.as_ref().is_some_and(|d| d.settings) { self.draw_drop(); }
+        self.flush(); // into the settings window's own canvas, before it's swapped back
         sw.content_h = bottom + 24.0;
         sw.hits = std::mem::take(&mut self.hits);
-        if sw.s != s0 { let _ = self.scratch.target.SetPixelsPerDip(s0); }
+        if sw.s != s0 { let _ = self.scratch.borrow().target.SetPixelsPerDip(s0); }
         std::mem::swap(&mut self.canvas, &mut sw.canvas);
         (self.w, self.h, self.s) = (w0, h0, s0);
         self.hits = hits0;
-        self.cuts = cuts0;
+        *self.cuts.borrow_mut() = cuts0;
         (self.strip, self.text_clip, self.paging) = (strip0, clip0, paging0);
         let _ = InvalidateRect(sw.hwnd, None, false);
         self.setwin = Some(sw);

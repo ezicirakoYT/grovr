@@ -50,13 +50,13 @@ impl App {
     }
     /// The page dimmed (nothing under the card answers the pointer), the card with its shadow, its title and the line
     /// under it, and its × (answering `close` when given).
-    pub(crate) unsafe fn card_frame(&mut self, texts: &mut Vec<Text>, (l, t, r, b): (f32, f32, f32, f32), title: &str, sub: &str, close: Option<Click>) {
+    pub(crate) unsafe fn card_frame(&mut self, (l, t, r, b): (f32, f32, f32, f32), title: &str, sub: &str, close: Option<Click>) {
         self.rrect(0.0, 0.0, self.w, self.h, 0.0, 0x000000, 150);
         self.hit((0.0, 0.0, self.w, self.h), Click::Block);
         for k in (1..=5).rev() { let e = k as f32 * 4.0; self.rrect(l - e * 0.5, t - e * 0.3 + 8.0, r + e * 0.5, b + e + 6.0, 12.0 + e, 0x000000, 30); }
         self.rrect(l, t, r, b, 12.0, 0x1c1c1c, 255);
-        texts.push(Text { s: w16(title), font: F_PANEL_TITLE, r: (l + 28.0, t + 20.0, r - 60.0, t + 46.0), color: T1, right: false, spacing: false });
-        texts.push(Text { s: w16(sub), font: F_SMALL12, r: (l + 28.0, t + 46.0, r - 60.0, t + 64.0), color: T3, right: false, spacing: false });
+        self.text(Text { s: w16(title), font: F_PANEL_TITLE, r: (l + 28.0, t + 20.0, r - 60.0, t + 46.0), color: T1, right: false, spacing: false });
+        self.text(Text { s: w16(sub), font: F_SMALL12, r: (l + 28.0, t + 46.0, r - 60.0, t + 64.0), color: T3, right: false, spacing: false });
         self.icon(&self.ic.close16, r - 40.0, t + 22.0, 16.0, T2);
         if let Some(c) = close { self.hit((r - 48.0, t + 14.0, 32.0, 32.0), c); }
     }
@@ -65,30 +65,30 @@ impl App {
         if primary { self.text_w(&w16(label), F_SEMI) + 40.0 } else { self.text_w(&w16(label), F_BODY) + 36.0 }
     }
     /// A button at (x, y), 32 DIPs tall: the primary one light, the others dark; answering `click` when it's on.
-    pub(crate) unsafe fn card_button(&mut self, texts: &mut Vec<Text>, x: f32, y: f32, label: &str, primary: bool, on: bool, click: Click) {
+    pub(crate) unsafe fn card_button(&mut self, x: f32, y: f32, label: &str, primary: bool, on: bool, click: Click) {
         let w = self.button_w(label, primary);
         let (bg, fg) = match (primary, on) { (true, true) => (0xdedede, 0x141414), (true, false) => (0x3a3a3a, 0x8a8a8a), (false, true) => (0x262626, T1), (false, false) => (0x262626, T3) };
         self.rrect(x, y, x + w, y + 32.0, 6.0, bg, 255);
         let font = if primary { F_SEMI } else { F_BODY };
-        texts.push(Text { s: w16(label), font, r: (x, y, x + w, y + 32.0), color: fg, right: false, spacing: false }.centered(self.text_w(&w16(label), font)));
+        self.text(Text { s: w16(label), font, r: (x, y, x + w, y + 32.0), color: fg, right: false, spacing: false }.centered(self.text_w(&w16(label), font)));
         if on { self.hit((x, y, w, 32.0), click); }
     }
     /// The text box at (l, y) to r, 32 DIPs tall, with a magnifier; it always has the keys while its card is open.
-    pub(crate) unsafe fn line_box(&mut self, texts: &mut Vec<Text>, line: &Line, l: f32, y: f32, r: f32) {
+    pub(crate) unsafe fn line_box(&mut self, line: &Line, l: f32, y: f32, r: f32) {
         self.rrect(l, y, r, y + 32.0, 5.0, 0x2a2a2a, 255);
         self.rrect(l, y + 31.0, r, y + 32.0, 0.0, 0x6a6a6a, 255);
         self.icon(&self.ic.search, l + 10.0, y + 9.0, 14.0, T3);
         let tx = l + 32.0;
         if line.all && !line.text.is_empty() { let w = self.text_w(&line.text, F_BODY); self.rect(tx - 1.0, y + 8.0, (tx + w + 1.0).min(r - 6.0), y + 24.0, 0x3d4a5c); }
-        texts.push(Text { s: line.text.clone(), font: F_BODY, r: (tx, y, r - 8.0, y + 32.0), color: T1, right: false, spacing: false });
+        self.text(Text { s: line.text.clone(), font: F_BODY, r: (tx, y, r - 8.0, y + 32.0), color: T1, right: false, spacing: false });
         if !line.all { let cx = (tx + self.text_w(&line.text[..line.caret.min(line.text.len())], F_BODY)).min(r - 7.0); self.rect(cx, y + 8.0, cx + 1.0, y + 24.0, T1); }
     }
     /// A small toggle: a box with a tick when on, and its label; answering `click`.
-    pub(crate) unsafe fn card_tick(&mut self, texts: &mut Vec<Text>, x: f32, y: f32, label: &str, on: bool, click: Option<Click>) -> f32 {
+    pub(crate) unsafe fn card_tick(&mut self, x: f32, y: f32, label: &str, on: bool, click: Option<Click>) -> f32 {
         self.rrect(x, y + 3.0, x + 16.0, y + 19.0, 4.0, if on { 0xdedede } else { 0x5a5a5a }, 255);
         if on { self.icon(&self.ic.check, x + 2.0, y + 5.0, 12.0, 0x141414); } else { self.rrect(x + 1.5, y + 4.5, x + 14.5, y + 17.5, 3.0, 0x1c1c1c, 255); }
         let w = self.text_w(&w16(label), F_BODY);
-        texts.push(Text { s: w16(label), font: F_BODY, r: (x + 24.0, y, x + 24.0 + w + 2.0, y + 22.0), color: if on { T1 } else { T2 }, right: false, spacing: false });
+        self.text(Text { s: w16(label), font: F_BODY, r: (x + 24.0, y, x + 24.0 + w + 2.0, y + 22.0), color: if on { T1 } else { T2 }, right: false, spacing: false });
         if let Some(c) = click { self.hit((x - 4.0, y - 4.0, w + 32.0, 30.0), c); }
         w + 24.0
     }

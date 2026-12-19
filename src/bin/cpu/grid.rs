@@ -144,7 +144,7 @@ impl App {
 
     /// Covers (exact size, or a quiet placeholder when an album has no art), their two lines of text, the open panel.
     /// Only the rows in view are fetched; the rows just outside are queued for decoding while idle.
-    pub(crate) unsafe fn draw_grid(&mut self, g: &Grid, v: View, sub: Sub, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn draw_grid(&mut self, g: &Grid, v: View, sub: Sub) {
         let s = self.s;
         let (cw, ch) = (self.canvas.w as i32, self.canvas.h as i32);
         let (gy0, gy1) = self.clip_px(v.top, v.bottom);
@@ -199,17 +199,17 @@ impl App {
                 let (r1, r2) = ((x, y + g.tw + 6.0, x + g.tw, y + g.tw + 26.0), (x, y + g.tw + 25.0, x + g.tw, y + g.tw + 43.0));
                 self.mark_text(&w16(&ab.title), F_BODY, r1, v.top, v.bottom);
                 if !line2.is_empty() { self.mark_text(&w16(&line2), F_SMALL, r2, v.top, v.bottom); }
-                texts.push(Text { s: w16(&ab.title), font: F_BODY, r: r1, color: T1, right: false, spacing: false });
-                if !line2.is_empty() { texts.push(Text { s: w16(&line2), font: F_SMALL, r: r2, color: T2, right: false, spacing: false }); }
+                self.text(Text { s: w16(&ab.title), font: F_BODY, r: r1, color: T1, right: false, spacing: false });
+                if !line2.is_empty() { self.text(Text { s: w16(&line2), font: F_SMALL, r: r2, color: T2, right: false, spacing: false }); }
             }
         }
-        if let Some((_, p)) = &g.panel { self.draw_panel(p, v, texts); }
+        if let Some((_, p)) = &g.panel { self.draw_panel(p, v); }
     }
 
     /// The album panel: the cover's own colour as its surface, the title with play/pause beside it, "artist (year)" in
     /// the cover's hue, the tracks in balanced columns with the playing one lit, and a round × at the top right.
     /// Everything is drawn through the rows a frame may touch (the strip in a glide frame), so it slides under the bars.
-    pub(crate) unsafe fn draw_panel(&mut self, geo: &PanelGeo, v: View, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn draw_panel(&mut self, geo: &PanelGeo, v: View) {
         let s = self.s;
         let (px, py) = (geo.x, v.y(geo.top));
         if py >= v.bottom || py + geo.h <= v.top { return; }
@@ -326,7 +326,7 @@ impl App {
             }
         }
         if meets(py + P_PAD_TOP, py + P_PAD_TOP + 24.0) {
-            texts.push(Text { s: title, font: F_PANEL_TITLE, r: (px + P_PAD_X, py + P_PAD_TOP, px + P_PAD_X + title_w + 2.0, py + P_PAD_TOP + 24.0), color: T1, right: false, spacing: false });
+            self.text(Text { s: title, font: F_PANEL_TITLE, r: (px + P_PAD_X, py + P_PAD_TOP, px + P_PAD_X + title_w + 2.0, py + P_PAD_TOP + 24.0), color: T1, right: false, spacing: false });
         }
         if meets(py + P_PAD_TOP + 26.0, py + P_PAD_TOP + 45.0) {
             // artist (year) · N tracks · total time
@@ -335,27 +335,27 @@ impl App {
             let n = a.n_tracks;
             let size = format!("{} track{} · {}", thousands(n as usize), if n == 1 { "" } else { "s" }, fmt_long(secs as f32));
             let ay = if year.is_empty() { format!("{artist} · {size}") } else { format!("{artist} ({year}) · {size}") };
-            texts.push(Text { s: w16(&ay), font: F_PANEL_ARTIST, r: (px + P_PAD_X, py + P_PAD_TOP + 26.0, px + geo.w - 60.0, py + P_PAD_TOP + 45.0), color: hue_text(avg), right: false, spacing: false });
+            self.text(Text { s: w16(&ay), font: F_PANEL_ARTIST, r: (px + P_PAD_X, py + P_PAD_TOP + 26.0, px + geo.w - 60.0, py + P_PAD_TOP + 45.0), color: hue_text(avg), right: false, spacing: false });
         }
         let dim = tint(avg, 0.55);
         for &(item, x0, y, row_w, hh, _) in &rows {
             if !self.fresh(y - 6.0, y + hh + 6.0) { continue; }
             match item {
-                Item::Disc(d) => texts.push(Text { s: w16(&format!("Disc {d}")), font: F_SMALL, r: (x0 + 10.0, y + 4.0, x0 + row_w, y + hh), color: dim, right: false, spacing: false }),
+                Item::Disc(d) => self.text(Text { s: w16(&format!("Disc {d}")), font: F_SMALL, r: (x0 + 10.0, y + 4.0, x0 + row_w, y + hh), color: dim, right: false, spacing: false }),
                 Item::Track(k) => {
                     let tr = self.lib.track(k);
                     let on = k == cur;
                     let (c_num, c_title, c_art, c_dur) = if on { (lit, lit, lit, lit) } else { (dim, T1, dim, dim) };
-                    if !on { texts.push(Text { s: w16(&tr.no.to_string()), font: F_BODY, r: (x0 + 10.0, y, x0 + 40.0, y + hh), color: c_num, right: true, spacing: false }); }
+                    if !on { self.text(Text { s: w16(&tr.no.to_string()), font: F_BODY, r: (x0 + 10.0, y, x0 + 40.0, y + hh), color: c_num, right: true, spacing: false }); }
                     let title_r = x0 + row_w - 10.0 - 44.0 - 8.0;
                     let tt = w16(&tr.title);
                     // a guest artist sits right after the title, smaller and dimmer
                     if tr.artist != artist && !tr.artist.is_empty() {
                         let ax = x0 + 48.0 + self.text_w(&tt, F_BODY) + 8.0;
-                        if ax < title_r - 20.0 { texts.push(Text { s: w16(&tr.artist), font: F_SMALL, r: (ax, y + 1.0, title_r, y + hh), color: c_art, right: false, spacing: false }); }
+                        if ax < title_r - 20.0 { self.text(Text { s: w16(&tr.artist), font: F_SMALL, r: (ax, y + 1.0, title_r, y + hh), color: c_art, right: false, spacing: false }); }
                     }
-                    texts.push(Text { s: tt, font: F_BODY, r: (x0 + 48.0, y, title_r, y + hh), color: c_title, right: false, spacing: false });
-                    texts.push(Text { s: w16(&fmt_time(tr.secs)), font: F_BODY, r: (x0 + row_w - 10.0 - 44.0, y, x0 + row_w - 10.0, y + hh), color: c_dur, right: true, spacing: false });
+                    self.text(Text { s: tt, font: F_BODY, r: (x0 + 48.0, y, title_r, y + hh), color: c_title, right: false, spacing: false });
+                    self.text(Text { s: w16(&fmt_time(tr.secs)), font: F_BODY, r: (x0 + row_w - 10.0 - 44.0, y, x0 + row_w - 10.0, y + hh), color: c_dur, right: true, spacing: false });
                 }
             }
         }

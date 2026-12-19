@@ -44,6 +44,7 @@ mod coverfind;
 mod card;
 mod lyricfind;
 mod tagfind;
+mod draw;
 use library::Library;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -331,11 +332,11 @@ unsafe fn layout(dw: &IDWriteFactory, fonts: &[Fmt], t: &Text) -> Option<IDWrite
     }
     Some(lay)
 }
-type TextJob = (usize, Text, f32, u32);
+type TextJob = (TextKey, Text, f32, u32);
 /// Strings rasterized side by side: workers with their own DirectWrite fonts, bitmap target and renderer (made on
 /// their own thread; nothing COM crosses threads, only the string's description and its finished sprite). A frame
-/// hands over every string it hasn't drawn before, makes its share on the UI thread, and waits.
-struct TextPool { jobs: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<TextJob>>>, tx: std::sync::mpsc::Sender<TextJob>, done: std::sync::mpsc::Receiver<(usize, Option<Sprite>)> }
+/// hands over a string it hasn't drawn before as soon as it's asked for (draw.rs), and waits for it when it's painted.
+struct TextPool { jobs: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<TextJob>>>, tx: std::sync::mpsc::Sender<TextJob>, done: std::sync::mpsc::Receiver<(TextKey, Option<Sprite>)> }
 impl TextPool {
     fn new() -> TextPool {
         let (tx, rx) = std::sync::mpsc::channel::<TextJob>();
@@ -358,10 +359,10 @@ impl TextPool {
                 let mut scale = 0.0f32;
                 loop {
                     let job = { let Ok(rx) = jobs.lock() else { return }; match rx.recv() { Ok(j) => j, Err(_) => return } };
-                    let (i, t, s, gen) = job;
+                    let (k, t, s, gen) = job;
                     if s != scale { let _ = scratch.target.SetPixelsPerDip(s); scale = s; }
                     let sp = make_sprite(&dw, &fonts, &mut scratch, &gamma, &t, s, gen);
-                    if dtx.send((i, sp)).is_err() { return; }
+                    if dtx.send((k, sp)).is_err() { return; }
                 }
             });
         }
@@ -725,8 +726,9 @@ struct App {
     dw: IDWriteFactory,
     wic: IWICImagingFactory,
     canvas: Canvas,
-    scratch: Canvas, // small offscreen target where a string is rendered once to capture its coverage
-    sprites: HashMap<TextKey, Sprite>,
+    scratch: RefCell<Canvas>, // small offscreen target where a string is rendered once to capture its coverage
+    sprites: RefCell<HashMap<TextKey, Sprite>>, making: RefCell<HashSet<TextKey>>, // the strings' sprites, and those the workers are making
+    ops: RefCell<Vec<draw::Op>>, text_direct: Cell<bool>, // what's asked to be drawn, in order (draw.rs); text drawn uncached
     sprite_gen: u32,
     gamma: Gamma,
     fonts: Vec<Fmt>,
@@ -746,14 +748,14 @@ struct App {
     hero: Option<Hero>,
     bg_grey: Option<(u32, u32, f32, Vec<u8>)>, // half-res background, one period tall (width, height, scale, grey bytes)
     strip: Option<(f32, f32)>, // DIPs: while a glide frame draws only the strip that scrolled in
-    text_pool: Option<TextPool>, // started the first time a layer has several new strings at once
+    text_pool: RefCell<Option<TextPool>>, // started the first time a layer has several new strings at once
     pool: Option<DecodePool>, // started the first time a frame needs several covers at once
     small: HashMap<u64, ts::Pixmap>, // an album's cover at 8×8 (its panel's surface is made from it)
     warm: Option<Vec<usize>>, // the tabs the launch warm-up (timer 8) has still to draw, last first
     widths: RefCell<HashMap<(Vec<u16>, usize), f32>>, // text_w's answers (DIPs; the same at any scale)
     caps: RefCell<HashMap<usize, f32>>, // cap_mid's answers, per font
-    icon_sprites: RefCell<HashMap<(usize, u32, u32), ts::Pixmap>>,
-    shape_sprites: RefCell<HashMap<(u32, u32, u32, u8), ts::Pixmap>>, // row backgrounds (size, colour, alpha) // page icons, rendered once per icon, colour and size
+    icon_sprites: RefCell<HashMap<(usize, u32, u32), std::rc::Rc<ts::Pixmap>>>,
+    shape_sprites: RefCell<HashMap<(u32, u32, u32, u8), std::rc::Rc<ts::Pixmap>>>, // row backgrounds (size, colour, alpha) // page icons, rendered once per icon, colour and size
     strip_pad: i32, // pixels shapes may rasterize past the strip (put back afterwards), so its edges cut nothing
     text_clip: Option<(f32, f32)>, // DIPs: the rows page text may cover (it slides under the bars, cut at their edge)
     text_clip_x: Option<(f32, f32)>, // DIPs: the columns a sliding play-bar line is cut to
@@ -839,7 +841,7 @@ struct App {
     cpu_last: (u64, Instant),
     pl: playlists::PlState, // the Playlists tab
     tip: Option<tip::Tip>, tip_pt: (f32, f32), tip_gone: Option<Instant>, // the tooltip on show, where the pointer rests, when the last one went
-    cuts: Vec<((f32, f32, f32, f32), Vec<u16>)>, page_cuts: Vec<((f32, f32, f32, f32), Vec<u16>)>, // lines drawn cut short (their boxes), for tooltips
+    cuts: RefCell<Vec<((f32, f32, f32, f32), Vec<u16>)>>, page_cuts: RefCell<Vec<((f32, f32, f32, f32), Vec<u16>)>>, // lines drawn cut short (their boxes), for tooltips
     discord: discord::Presence, discord_sent: Option<Option<(u64, i64)>>, // Discord's status, and what it was last told (track, start ms)
 }
 
@@ -886,8 +888,8 @@ impl App {
         let bench = std::env::var("RT_BENCH").is_ok(); // the bench draws the mockup's state: playing, 0:45 in
         let env = |k: &str| std::env::var(k).ok();
         let mut app = App {
-            ic: icons::icons(), hwnd, s, w: pw as f32 / s, h: ph as f32 / s, dw, wic, canvas, scratch, sprites: HashMap::new(), sprite_gen: 0, gamma, fonts, mark: None,
-            lib, tiles: HashMap::new(), thumbs: HashMap::new(), frame: 0, prefetch: Vec::new(), prefetch_px: 0, playing_px: None, art_job: Default::default(), art_req: (u64::MAX, 0), panel_bg: None, hero: None, bg_grey: None, strip: None, warm: None, text_pool: None, widths: RefCell::default(), caps: RefCell::default(), pool: None, small: HashMap::new(), icon_sprites: RefCell::default(), shape_sprites: RefCell::default(), strip_pad: 0, text_clip: None, text_clip_x: None, marquee: (u64::MAX, Instant::now()), under: Vec::new(), drawn: None,
+            ic: icons::icons(), hwnd, s, w: pw as f32 / s, h: ph as f32 / s, dw, wic, canvas, scratch: RefCell::new(scratch), sprites: RefCell::default(), making: RefCell::default(), ops: RefCell::default(), text_direct: Cell::new(false), sprite_gen: 0, gamma, fonts, mark: None,
+            lib, tiles: HashMap::new(), thumbs: HashMap::new(), frame: 0, prefetch: Vec::new(), prefetch_px: 0, playing_px: None, art_job: Default::default(), art_req: (u64::MAX, 0), panel_bg: None, hero: None, bg_grey: None, strip: None, warm: None, text_pool: RefCell::new(None), widths: RefCell::default(), caps: RefCell::default(), pool: None, small: HashMap::new(), icon_sprites: RefCell::default(), shape_sprites: RefCell::default(), strip_pad: 0, text_clip: None, text_clip_x: None, marquee: (u64::MAX, Instant::now()), under: Vec::new(), drawn: None,
             tab: env("RT_TAB").and_then(|v| v.parse().ok()).unwrap_or(0), sort: 0, open: env("RT_OPEN").and_then(|v| v.parse().ok()).or(if bench { Some(alb) } else { None }), reveal: true, show_panel: false, tile_hold: None,
             art_sel: env("RT_ARTSEL").and_then(|v| v.parse().ok()), gen_sel: env("RT_GENRE").and_then(|v| v.parse().ok()), art_alb: env("RT_ARTALB").and_then(|v| v.parse().ok()), folder: env("RT_FOLDER").and_then(|v| v.parse().ok()).unwrap_or(0), list_reveal: true, pos: [0; 4], target: [0; 4], anim_t: Instant::now(), scrollers: Vec::new(), goto: None, goto_row: None,
             query: Vec::new(), sq: library::Query::default(), caret: 0, focus: false, caret_on: true, sb: searchbox::SearchState::default(),
@@ -903,7 +905,7 @@ impl App {
             full_ms: 0.0, prof: Vec::new(), bar_ms: 0.0, stats: env("RT_STATS").map(|_| Vec::new()), cpu_last: (cpu_time(), Instant::now()),
             pl: playlists::PlState::new(),
             discord: discord::Presence::default(), discord_sent: None,
-            tip: None, tip_pt: (-1.0, -1.0), tip_gone: None, cuts: Vec::new(), page_cuts: Vec::new(),
+            tip: None, tip_pt: (-1.0, -1.0), tip_gone: None, cuts: RefCell::default(), page_cuts: RefCell::default(),
         };
         if let Some(q) = env("RT_QUERY") {
             app.query = w16(&q); app.caret = app.query.len();
@@ -962,8 +964,8 @@ impl App {
         for i in 0..4 { self.pos[i] = ((self.pos[i] as f64 * k) as Fx / FX) * FX; self.target[i] = self.pos[i]; }
         self.s = dpi / 96.0;
         let _ = self.canvas.target.SetPixelsPerDip(self.s);
-        let _ = self.scratch.target.SetPixelsPerDip(self.s);
-        self.sprites.clear();
+        let _ = self.scratch.borrow().target.SetPixelsPerDip(self.s);
+        self.sprites.borrow_mut().clear();
         self.tiles.clear();
         self.thumbs.clear();
         self.playing_px = None;
@@ -996,48 +998,15 @@ impl App {
 
     // ---------- small helpers shared by the pages
 
-    /// A tiny-skia view of the frame buffer. The canvas outlives every frame it is used in.
+    /// A tiny-skia view of the frame buffer, everything asked for before painted first. The canvas outlives every frame
+    /// it is used in.
     unsafe fn pm(&self) -> ts::PixmapMut<'static> {
+        self.flush(); // what's asked for before this goes under it
         let b = std::slice::from_raw_parts_mut(self.canvas.bits, (self.canvas.w * self.canvas.h * 4) as usize);
         ts::PixmapMut::from_bytes(b, self.canvas.w, self.canvas.h).unwrap()
     }
-    unsafe fn px(&self) -> &'static mut [u8] { std::slice::from_raw_parts_mut(self.canvas.bits, (self.canvas.w * self.canvas.h * 4) as usize) }
-    /// Filled rectangle in DIPs (snapped to pixels).
-    unsafe fn rect(&self, l: f32, t: f32, r: f32, b: f32, c: u32) {
-        let s = self.s;
-        let (t, b) = match self.strip { Some((a, z)) => (t.max(a), b.min(z)), None => (t, b) };
-        if b <= t { return; }
-        if let Some(rr) = ts::Rect::from_ltrb((l * s).round(), (t * s).round(), (r * s).round(), (b * s).round()) { self.pm().fill_rect(rr, &paint(c, false), ts::Transform::identity(), None); }
-    }
-    /// Rounded rectangle in DIPs; `a` < 255 blends it.
-    unsafe fn rrect(&self, l: f32, t: f32, r: f32, b: f32, rad: f32, c: u32, a: u8) {
-        let s = self.s;
-        if let Some(p) = rrect_path((l * s).round(), (t * s).round(), (r * s).round(), (b * s).round(), rad * s, true, true) {
-            let (mut pm, dy) = self.pm_rows();
-            pm.fill_path(&p, &if a == 255 { paint(c, true) } else { painta(c, a) }, ts::FillRule::Winding, ts::Transform::from_translate(0.0, -dy), None);
-        }
-    }
-    /// A rounded rectangle cut (square) by the rows [top, bottom) DIPs, like a row sliding under a header. The shape is
-    /// rendered once (per size and colour) and composited, so it comes out the same however a frame cuts it.
-    unsafe fn rrect_in(&self, l: f32, t: f32, r: f32, b: f32, rad: f32, c: u32, a: u8, top: f32, bottom: f32) {
-        let s = self.s;
-        let (x, y) = ((l * s).round() as i32, (t * s).round() as i32);
-        let (w, h) = (((r * s).round() as i32 - x).max(1) as u32, ((b * s).round() as i32 - y).max(1) as u32);
-        let key = (w, h, c, a);
-        let mut cache = self.shape_sprites.borrow_mut();
-        if !cache.contains_key(&key) {
-            let mut sp = ts::Pixmap::new(w, h).unwrap();
-            if let Some(p) = rrect_path(0.0, 0.0, w as f32, h as f32, rad * s, true, true) {
-                sp.fill_path(&p, &if a == 255 { paint(c, true) } else { painta(c, a) }, ts::FillRule::Winding, ts::Transform::identity(), None);
-            }
-            if cache.len() > 32 { cache.clear(); }
-            cache.insert(key, sp);
-        }
-        let (pm, dy) = self.pm_rows();
-        let (h0, h1) = (dy as i32, dy as i32 + pm.height() as i32);
-        let (y0, y1) = (((top * s).round() as i32).max(h0), ((bottom * s).round() as i32).min(h1));
-        composite(self.px(), self.canvas.w as i32, self.canvas.h as i32, &cache[&key], x, y, y0, y1);
-    }
+    unsafe fn px(&self) -> &'static mut [u8] { self.flush(); std::slice::from_raw_parts_mut(self.canvas.bits, (self.canvas.w * self.canvas.h * 4) as usize) }
+
     /// The rows a glide frame may draw into: the strip that scrolled in (a pixmap over just those rows, and its top
     /// in pixels), or the whole canvas. Shapes cut by the view's edges are drawn through it.
     unsafe fn pm_rows(&self) -> (ts::PixmapMut<'static>, f32) {
@@ -1047,39 +1016,6 @@ impl App {
         let rows = (y1 - y0).max(1) as usize;
         let b = std::slice::from_raw_parts_mut(self.canvas.bits.add(y0 as usize * cw * 4), cw * rows * 4);
         (ts::PixmapMut::from_bytes(b, cw as u32, rows as u32).unwrap(), y0 as f32)
-    }
-    /// A page icon: rendered once into a small sprite, then composited (per pixel, so a glide frame drawing it in two
-    /// strips gets exactly what a full frame gets — a stroke cut by a pixmap's edge anti-aliases differently).
-    unsafe fn page_icon(&self, ic: &icons::Icon, x: f32, y: f32, size: f32, color: u32) {
-        let s = self.s;
-        let px = (size * s).ceil() as u32 + 2;
-        let key = (ic as *const icons::Icon as usize, color, px);
-        let mut cache = self.icon_sprites.borrow_mut();
-        if !cache.contains_key(&key) {
-            let mut sp = ts::Pixmap::new(px, px).unwrap();
-            draw_icon(&mut sp.as_mut(), ic, 1.0 / s, 1.0 / s, size, color, s);
-            if cache.len() > 64 { cache.clear(); }
-            cache.insert(key, sp);
-        }
-        let (pm, dy) = self.pm_rows();
-        let (r0, r1) = (dy as i32, dy as i32 + pm.height() as i32);
-        composite(self.px(), self.canvas.w as i32, self.canvas.h as i32, &cache[&key], (x * s).round() as i32 - 1, (y * s).round() as i32 - 1, r0, r1);
-    }
-    /// A page icon cut to the rows [top, bottom) DIPs (a mark in a list row sliding under its header).
-    unsafe fn page_icon_in(&self, ic: &icons::Icon, x: f32, y: f32, size: f32, color: u32, top: f32, bottom: f32) {
-        let s = self.s;
-        let px = (size * s).ceil() as u32 + 2;
-        let key = (ic as *const icons::Icon as usize, color, px);
-        let mut cache = self.icon_sprites.borrow_mut();
-        if !cache.contains_key(&key) {
-            let mut sp = ts::Pixmap::new(px, px).unwrap();
-            draw_icon(&mut sp.as_mut(), ic, 1.0 / s, 1.0 / s, size, color, s);
-            if cache.len() > 64 { cache.clear(); }
-            cache.insert(key, sp);
-        }
-        let (pm, dy) = self.pm_rows();
-        let (r0, r1) = ((dy as i32).max((top * s).round() as i32), (dy as i32 + pm.height() as i32).min((bottom * s).round() as i32));
-        composite(self.px(), self.canvas.w as i32, self.canvas.h as i32, &cache[&key], (x * s).round() as i32 - 1, (y * s).round() as i32 - 1, r0, r1);
     }
     /// Whether something (whole-or-nothing: text, icons, lit rows) is new in this frame: always, unless a glide frame
     /// is drawing a strip and it lies outside it (then it is already on screen, moved there with the pixels).
@@ -1100,7 +1036,6 @@ impl App {
         let (x, y) = (((cx - MARK_DIP / 2.0) * self.s).round() as i32, ((cy - MARK_DIP / 2.0) * self.s).round() as i32);
         composite(self.px(), self.canvas.w as i32, self.canvas.h as i32, m, x, y, 0, (TOP * self.s).round() as i32);
     }
-    unsafe fn icon(&self, ic: &icons::Icon, x: f32, y: f32, size: f32, color: u32) { draw_icon(&mut self.pm(), ic, x, y, size, color, self.s); }
     fn hit(&mut self, r: (f32, f32, f32, f32), c: Click) { if self.paging { self.page_hits.push((r, c)) } else { self.hits.push((r, c)) } }
     fn content_w(&self) -> f32 { self.w - if self.pane.is_some() { SIDE_W } else { 0.0 } }
     fn cur(&self) -> u64 { self.queue.get(self.qi).unwrap_or(0) }
@@ -1372,82 +1307,6 @@ impl App {
             let _ = lay.Draw(Some(ctx), &self.canvas.renderer, t.r.0, t.r.1);
         }
     }
-    /// Draw a layer's text (cached, or straight mid-drag) and empty the list.
-    unsafe fn flush(&mut self, texts: &mut Vec<Text>) {
-        self.note_cuts(texts);
-        if self.live { self.draw_texts(texts); } else { self.draw_texts_cached(texts); }
-        texts.clear();
-    }
-
-    /// Cached drawing: identical pixels to draw_texts (within rounding), but each string is rasterized only once.
-    unsafe fn draw_texts_cached(&mut self, texts: &[Text]) {
-        let (s, gen) = (self.s, self.sprite_gen);
-        // the rows text may touch: its clip, cut to the strip in a glide frame (ink may overhang a box by a few pixels,
-        // so text near the strip is drawn too, clipped to it)
-        let (ca, cz) = { let (a, z) = self.text_clip.unwrap_or((-1e9, 1e9)); self.strip.map_or((a, z), |(sa, sz)| (a.max(sa), z.min(sz))) };
-        let (clip0, clip1) = ((ca * s).round().max(0.0) as i32, (cz * s).round().min(self.canvas.h as f32) as i32);
-        let key_of = |t: &Text| {
-            let (l, tp, r, b) = t.r;
-            let (px, py) = (l * s, tp * s);
-            let (fx, fy) = (((px - px.floor()) * 256.0).round() as u16, ((py - py.floor()) * 256.0).round() as u16);
-            TextKey { s: t.s.clone(), font: t.font, w: (r - l).to_bits(), h: (b - tp).to_bits(), right: t.right, spacing: t.spacing, color: t.color, fx, fy }
-        };
-        // each string's key, once (None: outside the rows this layer may touch)
-        let keys: Vec<Option<TextKey>> = texts.iter().map(|t| (!(t.r.3 + 6.0 <= ca || t.r.1 - 6.0 >= cz)).then(|| key_of(t))).collect();
-        {
-            // the strings this layer hasn't drawn before, made side by side (a first visit to a page, a resize)
-            let mut seen = HashSet::new();
-            let new: Vec<(TextKey, &Text)> = keys.iter().zip(texts).filter_map(|(k, t)| k.as_ref().map(|k| (k, t)))
-                .filter(|(k, _)| !self.sprites.contains_key(*k) && seen.insert((*k).clone())).map(|(k, t)| (k.clone(), t)).collect();
-            if new.len() >= 4 {
-                if self.text_pool.is_none() { self.text_pool = Some(TextPool::new()); }
-                let pool = self.text_pool.as_ref().unwrap();
-                let n = new.len();
-                for (i, (_, t)) in new.iter().enumerate() { let _ = pool.tx.send((i, (*t).clone(), s, gen)); }
-                let mut out: Vec<Option<Sprite>> = (0..n).map(|_| None).collect();
-                let mut got = 0;
-                loop {
-                    let job = pool.jobs.try_lock().ok().and_then(|rx| rx.try_recv().ok());
-                    let Some((i, t, _, _)) = job else { break };
-                    out[i] = make_sprite(&self.dw, &self.fonts, &mut self.scratch, &self.gamma, &t, s, gen); got += 1;
-                }
-                while got < n { match pool.done.recv() { Ok((i, sp)) => { out[i] = sp; got += 1; } Err(_) => break } }
-                for ((k, _), sp) in new.into_iter().zip(out) { if let Some(sp) = sp { self.sprites.insert(k, sp); } }
-            }
-        }
-        for (t, key) in texts.iter().zip(keys) {
-            let Some(key) = key else { continue };
-            let (ax, ay) = ((t.r.0 * s).floor(), (t.r.1 * s).floor());
-            if !self.sprites.contains_key(&key) {
-                let Some(sp) = make_sprite(&self.dw, &self.fonts, &mut self.scratch, &self.gamma, t, s, gen) else { continue };
-                self.sprites.insert(key.clone(), sp);
-            }
-            let (cw, ch) = (self.canvas.w as i32, self.canvas.h as i32);
-            let dst = std::slice::from_raw_parts_mut(self.canvas.bits, (cw * ch * 4) as usize);
-            let Some(sp) = self.sprites.get_mut(&key) else { continue };
-            sp.used = gen;
-            let (lin, inv) = (&self.gamma.lin, &self.gamma.inv);
-            let lc = [lin[(t.color & 255) as usize] as u32, lin[(t.color >> 8 & 255) as usize] as u32, lin[(t.color >> 16 & 255) as usize] as u32];
-            let (gx, gy) = (ax as i32 + sp.x0, ay as i32 + sp.y0);
-            for y in gy.max(0).max(clip0)..(gy + sp.h).min(ch).min(clip1) {
-                let srow = ((y - gy) * sp.w * 3) as usize;
-                let drow = (y * cw) as usize * 4;
-                let (cx0, cx1) = self.text_clip_x.map_or((0, cw), |(a, z)| (((a * s).round() as i32).max(0), ((z * s).round() as i32).min(cw)));
-                for x in gx.max(0).max(cx0)..(gx + sp.w).min(cw).min(cx1) {
-                    let si = srow + ((x - gx) * 3) as usize;
-                    let a = &sp.a[si..si + 3];
-                    if a[0] | a[1] | a[2] == 0 { continue; }
-                    let di = drow + x as usize * 4;
-                    for k in 0..3 {
-                        let ak = a[k] as u32;
-                        let v = (lin[dst[di + k] as usize] as u32 * (255 - ak) + lc[k] * ak + 127) / 255;
-                        dst[di + k] = inv[v as usize];
-                    }
-                }
-            }
-        }
-    }
-
     // ---------- the frame
 
     /// Full frame, in layers so nothing bleeds across: page, side pane, top bar, play bar, menu.
@@ -1460,7 +1319,7 @@ impl App {
         self.sprite_gen = self.sprite_gen.wrapping_add(1);
         self.full_gen = self.sprite_gen;
         self.hits.clear();
-        self.cuts.clear();
+        self.cuts.borrow_mut().clear();
         self.measure_top();
         let mut prof: Vec<(&'static str, f32)> = Vec::new();
         let mut tk = Instant::now();
@@ -1470,23 +1329,22 @@ impl App {
         self.overlay();
         self.drawn = (self.tab != 1 && self.tab != GENRES && !self.menu && self.prefs.bg != 2).then_some((self.tab, self.content_w(), self.s, self.pos[0], self.pos[1]));
         prof.push(("page", tk.elapsed().as_secs_f32() * 1000.0)); tk = Instant::now();
-        let mut texts: Vec<Text> = Vec::new();
-        if self.pane.is_some() { self.draw_side(&mut texts); self.flush(&mut texts); self.draw_scrollbars(true); }
+        if self.pane.is_some() { self.draw_side(); self.flush(); self.draw_scrollbars(true); }
         prof.push(("side pane", tk.elapsed().as_secs_f32() * 1000.0)); tk = Instant::now();
-        self.draw_top(&mut texts);
-        self.flush(&mut texts);
+        self.draw_top();
+        self.flush();
         prof.push(("top bar", tk.elapsed().as_secs_f32() * 1000.0)); tk = Instant::now();
         self.render_bar();
         self.bar_hits();
         prof.push(("play bar", tk.elapsed().as_secs_f32() * 1000.0)); tk = Instant::now();
-        self.draw_suggest(&mut texts); self.flush(&mut texts);
-        if self.menu { self.draw_menu(&mut texts); self.flush(&mut texts); }
-        if self.ctx.is_some() { self.draw_ctx(&mut texts); self.flush(&mut texts); }
-        if self.main_drop() { self.draw_drop(&mut texts); self.flush(&mut texts); }
-        if self.tags.is_some() { self.draw_tags(&mut texts); self.flush(&mut texts); }
-        if self.find.is_some() { self.draw_find(&mut texts); self.flush(&mut texts); }
-        if self.lyr_find.is_some() { self.draw_lyr(&mut texts); self.flush(&mut texts); }
-        if self.tag_find.is_some() { self.draw_tagf(&mut texts); self.flush(&mut texts); }
+        self.draw_suggest(); self.flush();
+        if self.menu { self.draw_menu(); self.flush(); }
+        if self.ctx.is_some() { self.draw_ctx(); self.flush(); }
+        if self.main_drop() { self.draw_drop(); self.flush(); }
+        if self.tags.is_some() { self.draw_tags(); self.flush(); }
+        if self.find.is_some() { self.draw_find(); self.flush(); }
+        if self.lyr_find.is_some() { self.draw_lyr(); self.flush(); }
+        if self.tag_find.is_some() { self.draw_tagf(); self.flush(); }
         if self.tip.is_some() { self.draw_tip(0.0); }
         self.forget(false);
         prof.push(("rest", tk.elapsed().as_secs_f32() * 1000.0));
@@ -1500,15 +1358,14 @@ impl App {
     /// The page layer alone (its hits are kept apart, so a scroll can redraw just this): content, scrollbars.
     unsafe fn draw_page(&mut self) {
         self.page_hits.clear();
-        self.page_cuts.clear();
+        self.page_cuts.borrow_mut().clear();
         self.scrollers.retain(|s| s.region == Region::Side);
         self.prefetch.clear();
         self.paging = true;
-        let mut texts: Vec<Text> = Vec::new();
         self.text_clip = Some((TOP, self.h - BAR));
-        match self.tab { 0 => self.page_albums(&mut texts), 1 => self.page_artists(&mut texts), 2 => self.page_folders(&mut texts), 3 => self.page_tracks(&mut texts), GENRES => self.page_genres(&mut texts), _ => self.page_playlists(&mut texts) }
+        match self.tab { 0 => self.page_albums(), 1 => self.page_artists(), 2 => self.page_folders(), 3 => self.page_tracks(), GENRES => self.page_genres(), _ => self.page_playlists() }
         self.text_clip = Some((TOP, self.h - BAR));
-        self.flush(&mut texts);
+        self.flush();
         self.text_clip = None;
         self.paging = false;
     }
@@ -1633,9 +1490,9 @@ impl App {
         let keep = (self.tab, self.pos, self.target, take(&mut self.hits), take(&mut self.page_hits), take(&mut self.scrollers), take(&mut self.prefetch), self.prefetch_px,
             self.drawn, take(&mut self.under), take(&mut self.tab_x), self.head_w, self.hero.take(), self.panel_bg.take());
         self.tab = i;
-        let cuts = (take(&mut self.cuts), take(&mut self.page_cuts));
+        let cuts = (self.cuts.take(), self.page_cuts.take());
         let _ = self.render();
-        (self.cuts, self.page_cuts) = cuts;
+        (*self.cuts.borrow_mut(), *self.page_cuts.borrow_mut()) = cuts;
         (self.tab, self.pos, self.target, self.hits, self.page_hits, self.scrollers, self.prefetch, self.prefetch_px, self.drawn, self.under, self.tab_x, self.head_w) =
             (keep.0, keep.1, keep.2, keep.3, keep.4, keep.5, keep.6, keep.7, keep.8, keep.9, keep.10, keep.11);
         // the page on show keeps its own header band and panel surface (single slots: the warmed tab's are dropped)
@@ -1647,7 +1504,7 @@ impl App {
     /// step keeps the strings of the last full frame too (the bars' and side pane's, which it didn't redraw).
     unsafe fn forget(&mut self, _partial: bool) {
         let gen = self.sprite_gen;
-        trim(&mut self.sprites, |v| v.used, |v| v.a.len() + 64, gen, 8 << 20);
+        trim(&mut self.sprites.borrow_mut(), |v| v.used, |v| v.a.len() + 64, gen, 8 << 20);
         let f = self.frame;
         let keep: HashSet<u64> = self.prefetch.iter().copied().collect();
         for k in &keep { if let Some(c) = self.tiles.get_mut(k) { c.used = f; } }
@@ -3070,7 +2927,7 @@ fn main() -> Result<()> {
             println!("  phases (ms): {}", acc.iter().map(|(nm, ms)| format!("{nm} {:.1}", ms / n as f32)).collect::<Vec<_>>().join(" | "));
             // RT_SEL=<row>,<row>.. chooses Tracks-page rows; RT_CTX=x,y right-clicks there (DIPs) — for looking at both
             if let Ok(v) = std::env::var("RT_SEL") { for r in v.split(',').filter_map(|x| x.parse::<u64>().ok()) { if let Some(&t) = app.lib.ids(library::List::Tracks, r, r + 1).first() { app.selected.insert(t); } } let _ = app.render(); }
-            if let Some((x, y)) = std::env::var("RT_CTX").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))) { app.open_ctx(x, y); app.hot = Hot::Ctx(std::env::var("RT_CTXHOT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1)); let _ = app.render(); } // RT_CTXHOT=<n>: the nth item lit (a submenu's opens)
+            if let Some((x, y)) = std::env::var("RT_CTX").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))) { app.open_ctx(x, y); let h = std::env::var("RT_CTXHOT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1); if h >= side::FIND_SUB { app.find_sub = true; } else if h >= playlists::SUB { app.pl.sub = true; } app.hot = Hot::Ctx(h); let _ = app.render(); } // RT_CTXHOT=<n>: the nth item lit (a submenu's opens)
             // RT_DROP=1 opens the Sort dropdown (its second choice under the pointer)
             if std::env::var("RT_DROP").is_ok() { app.click(Click::Sort); app.hot = Hot::Drop(1); let _ = app.render(); }
             // RT_TIP=x,y (DIPs): the pointer rests there: its tooltip, then the play bar's own redraw over it, checked
@@ -3091,11 +2948,11 @@ fn main() -> Result<()> {
             if let Some(sc) = std::env::var("RT_SETBODY").ok().and_then(|v| v.parse::<f32>().ok()) {
                 let (w, h) = (app.canvas.w as f32, app.canvas.h as f32);
                 if let Some(r) = ts::Rect::from_ltrb(0.0, 0.0, w, h) { app.pm().fill_rect(r, &paint(PAGE, false), ts::Transform::identity(), None); }
-                let mut t = Vec::new();
                 let page = std::env::var("RT_SETPAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
                 // RT_ALSO=<device id>: that device shown as playing along
                 if let Ok(id) = std::env::var("RT_ALSO") { app.prefs.also.push(id); }
-                app.settings_view(&mut t, page, sc);
+                app.settings_view(page, sc);
+                app.flush();
             }
             // RT_OPENPATHS=<path>;<path>..: open them as from Explorer; print the queue (o: from outside) and the music folders
             if let Ok(v) = std::env::var("RT_OPENPATHS") {

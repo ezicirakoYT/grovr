@@ -206,7 +206,7 @@ impl App {
         ((l, t, r, b), geo)
     }
     /// The card, over everything.
-    pub(crate) unsafe fn draw_tags(&mut self, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn draw_tags(&mut self) {
         let Some(e) = &self.tags else { return };
         let (n, first, saving) = (e.tracks.len(), e.tracks[0], e.saving);
         let cover = match &e.cover { CoverEdit::Keep => 0, CoverEdit::Replace(..) => 1, CoverEdit::Remove => 2 };
@@ -223,9 +223,9 @@ impl App {
         for k in (1..=5).rev() { let e = k as f32 * 4.0; self.rrect(l - e * 0.5, t - e * 0.3 + 8.0, r + e * 0.5, b + e + 6.0, 12.0 + e, 0x000000, 30); }
         self.rrect(l, t, r, b, 12.0, 0x1c1c1c, 255);
         // what's being edited
-        texts.push(Text { s: w16("Edit tags"), font: F_PANEL_TITLE, r: (l + 28.0, t + 20.0, r - 60.0, t + 46.0), color: T1, right: false, spacing: false });
+        self.text(Text { s: w16("Edit tags"), font: F_PANEL_TITLE, r: (l + 28.0, t + 20.0, r - 60.0, t + 46.0), color: T1, right: false, spacing: false });
         let sub = if n == 1 { self.lib.path(first).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default() } else { format!("{n} tracks \u{00b7} a field they don't share is left as each file has it unless you type in it") };
-        texts.push(Text { s: w16(&sub), font: F_SMALL12, r: (l + 28.0, t + 46.0, r - 28.0, t + 64.0), color: T3, right: false, spacing: false });
+        self.text(Text { s: w16(&sub), font: F_SMALL12, r: (l + 28.0, t + 46.0, r - 28.0, t + 64.0), color: T3, right: false, spacing: false });
         self.icon(&self.ic.close16, r - 40.0, t + 22.0, 16.0, T2);
         if saving.is_none() { self.hit((r - 48.0, t + 14.0, 32.0, 32.0), Click::TagCancel); }
         // the cover, large, with its buttons under it
@@ -234,14 +234,14 @@ impl App {
         match cover {
             0 => self.small_cover(album, cx, cy, cs),
             1 if matches!(&self.tags, Some(TagEdit { cover: CoverEdit::Replace(_, Some(_)), .. })) => { if let Some(TagEdit { cover: CoverEdit::Replace(_, Some((_, img))), .. }) = &self.tags { self.draw_pix(img, cx, cy); } }
-            1 => { self.rrect(cx, cy, cx + cs, cy + cs, 6.0, 0x243024, 255); texts.push(Text { s: w16("New cover chosen"), font: F_BODY, r: (cx, cy, cx + cs, cy + cs), color: T1, right: false, spacing: false }.centered(self.text_w(&w16("New cover chosen"), F_BODY))); }
-            _ => { self.rrect(cx, cy, cx + cs, cy + cs, 6.0, 0x262626, 255); texts.push(Text { s: w16("No cover"), font: F_BODY, r: (cx, cy, cx + cs, cy + cs), color: T3, right: false, spacing: false }.centered(self.text_w(&w16("No cover"), F_BODY))); }
+            1 => { self.rrect(cx, cy, cx + cs, cy + cs, 6.0, 0x243024, 255); self.text(Text { s: w16("New cover chosen"), font: F_BODY, r: (cx, cy, cx + cs, cy + cs), color: T1, right: false, spacing: false }.centered(self.text_w(&w16("New cover chosen"), F_BODY))); }
+            _ => { self.rrect(cx, cy, cx + cs, cy + cs, 6.0, 0x262626, 255); self.text(Text { s: w16("No cover"), font: F_BODY, r: (cx, cy, cx + cs, cy + cs), color: T3, right: false, spacing: false }.centered(self.text_w(&w16("No cover"), F_BODY))); }
         }
         let bw = (cs - 10.0) / 2.0;
         let (x1, x2) = (cx, cx + bw + 10.0);
         for (x, label, k) in [(x1, "Change\u{2026}", 0u8), (x2, "Remove", 1u8)] {
             self.rrect(x, cy + cs + 12.0, x + bw, cy + cs + 42.0, 5.0, 0x262626, 255);
-            texts.push(Text { s: w16(label), font: F_BODY, r: (x, cy + cs + 12.0, x + bw, cy + cs + 42.0), color: if saving.is_none() { T1 } else { T3 }, right: false, spacing: false }.centered(self.text_w(&w16(label), F_BODY)));
+            self.text(Text { s: w16(label), font: F_BODY, r: (x, cy + cs + 12.0, x + bw, cy + cs + 42.0), color: if saving.is_none() { T1 } else { T3 }, right: false, spacing: false }.centered(self.text_w(&w16(label), F_BODY)));
             if saving.is_none() { self.hit((x, cy + cs + 12.0, bw, 30.0), Click::TagCover(k)); }
         }
         // the fields: a label over each box
@@ -251,17 +251,17 @@ impl App {
             let f = &e.fields[i];
             let on = e.focus == Some(i);
             let (text, caret, all, known) = (f.text.clone(), f.caret.min(f.text.len()), f.all, f.orig.is_some());
-            texts.push(Text { s: w16(KEYS[i].1), font: F_SMALL12, r: (fl, fy - 18.0, fr, fy - 2.0), color: T3, right: false, spacing: false });
+            self.text(Text { s: w16(KEYS[i].1), font: F_SMALL12, r: (fl, fy - 18.0, fr, fy - 2.0), color: T3, right: false, spacing: false });
             self.rrect(fl, fy, fr, fy + 30.0, 5.0, if on { 0x2a2a2a } else { 0x232323 }, 255);
             if on { self.rrect(fl, fy + 29.0, fr, fy + 30.0, 0.0, 0x6a6a6a, 255); }
             self.hit((fl, fy - 18.0, fr - fl, 48.0), Click::TagField(i as u8));
             let tx = fl + 10.0;
             if text.is_empty() && !on {
                 let ph = if known { "" } else if i >= 8 { "Kept as it is" } else { "Various" };
-                texts.push(Text { s: w16(ph), font: F_BODY, r: (tx, fy, fr - 8.0, fy + 30.0), color: T3, right: false, spacing: false });
+                self.text(Text { s: w16(ph), font: F_BODY, r: (tx, fy, fr - 8.0, fy + 30.0), color: T3, right: false, spacing: false });
             } else {
                 if on && all { let w = self.text_w(&text, F_BODY); self.rect(tx - 1.0, fy + 7.0, (tx + w + 1.0).min(fr - 6.0), fy + 23.0, 0x3d4a5c); }
-                texts.push(Text { s: text.clone(), font: F_BODY, r: (tx, fy, fr - 8.0, fy + 30.0), color: T1, right: false, spacing: false });
+                self.text(Text { s: text.clone(), font: F_BODY, r: (tx, fy, fr - 8.0, fy + 30.0), color: T1, right: false, spacing: false });
                 if on && !all && blink { let cx = (tx + self.text_w(&text[..caret], F_BODY)).min(fr - 7.0); self.rect(cx, fy + 7.0, cx + 1.0, fy + 23.0, T1); }
             }
         }
@@ -273,11 +273,11 @@ impl App {
         let sx = r - 28.0 - sw;
         let ccx = sx - 10.0 - cwid;
         self.rrect(sx, by, sx + sw, by + 32.0, 6.0, if busy { 0x3a3a3a } else { 0xdedede }, 255);
-        texts.push(Text { s: w16("Save"), font: F_SEMI, r: (sx, by, sx + sw, by + 32.0), color: 0x141414, right: false, spacing: false }.centered(self.text_w(&w16("Save"), F_SEMI)));
+        self.text(Text { s: w16("Save"), font: F_SEMI, r: (sx, by, sx + sw, by + 32.0), color: 0x141414, right: false, spacing: false }.centered(self.text_w(&w16("Save"), F_SEMI)));
         self.rrect(ccx, by, ccx + cwid, by + 32.0, 6.0, 0x262626, 255);
-        texts.push(Text { s: w16("Cancel"), font: F_BODY, r: (ccx, by, ccx + cwid, by + 32.0), color: if busy { T3 } else { T1 }, right: false, spacing: false }.centered(self.text_w(&w16("Cancel"), F_BODY)));
+        self.text(Text { s: w16("Cancel"), font: F_BODY, r: (ccx, by, ccx + cwid, by + 32.0), color: if busy { T3 } else { T1 }, right: false, spacing: false }.centered(self.text_w(&w16("Cancel"), F_BODY)));
         if !busy { self.hit((sx, by, sw, 32.0), Click::TagSave); self.hit((ccx, by, cwid, 32.0), Click::TagCancel); }
         let msg = match (saving, &self.tags) { (Some((d, tt)), _) => format!("Saving {d} of {tt}\u{2026}"), (None, Some(e)) => e.msg.clone(), _ => String::new() };
-        if !msg.is_empty() { texts.push(Text { s: w16(&msg), font: F_SMALL12, r: (l + 28.0, by, ccx - 16.0, by + 32.0), color: T2, right: false, spacing: false }); }
+        if !msg.is_empty() { self.text(Text { s: w16(&msg), font: F_SMALL12, r: (l + 28.0, by, ccx - 16.0, by + 32.0), color: T2, right: false, spacing: false }); }
     }
 }

@@ -68,9 +68,9 @@ impl App {
             let cy = (r.1 + r.3) / 2.0;
             (String::from_utf16_lossy(s), (r.0, cy - 9.0, r.2 - r.0, 18.0), x.clamp(r.0 + 6.0, r.2 - 6.0))
         });
-        if let Some(t) = line(&self.cuts) { return Some(t); }
+        if let Some(t) = line(&self.cuts.borrow()) { return Some(t); }
         if self.hits.iter().any(|(r, _)| inside(r)) || y < TOP || y >= self.h - BAR || x >= self.content_w() { return None; }
-        line(&self.page_cuts)
+        line(&self.page_cuts.borrow())
     }
 
     /// The pointer moved (not dragging). Starts the wait for a tooltip; a tooltip showing stays while the pointer is
@@ -165,9 +165,9 @@ impl App {
         composite(dst, cw, ch, &t.img, t.at.0, t.at.1, (y0 * self.s).floor() as i32, ch);
         let (bx, s) = (t.bx, w16(&t.text));
         let clip = self.text_clip.replace((y0.max(0.0), self.h));
-        let texts = [Text { s, font: F_SMALL12, r: (bx.0 + PAD_X, bx.1, bx.2 - PAD_X + 1.0, bx.3), color: T1, right: false, spacing: false }];
-        if self.live { self.draw_texts(&texts); } else { self.draw_texts_cached(&texts); } // not flush: its own line isn't a cut one
+        self.text(Text { s, font: F_SMALL12, r: (bx.0 + PAD_X, bx.1, bx.2 - PAD_X + 1.0, bx.3), color: T1, right: false, spacing: false });
         self.text_clip = clip;
+        self.flush();
     }
 
     /// The play bar redrawn alone (a playback tick, the seek or volume being dragged), the tooltip's part on it put
@@ -175,17 +175,5 @@ impl App {
     pub(crate) unsafe fn bar_frame(&mut self) {
         self.render_bar();
         if self.tip.as_ref().is_some_and(|t| t.bx.3 + TAIL >= self.h - BAR || t.anchor.1 >= self.h - BAR) { self.draw_tip(self.h - BAR); }
-    }
-
-    /// Notes the lines a layer drew cut short (wider than their box), for their tooltips. Wrapped text (lyrics, a
-    /// bio) isn't cut, only folded.
-    pub(crate) unsafe fn note_cuts(&mut self, texts: &[Text]) {
-        for t in texts {
-            if matches!(t.font, F_BIO | F_LYRIC | F_LYRIC_C) || t.s.is_empty() || t.r.2 - t.r.0 < 8.0 { continue; }
-            if self.text_w(&t.s, t.font) > t.r.2 - t.r.0 + 0.5 {
-                let r = (t.r.0, t.r.1, t.r.2, t.r.3);
-                if self.paging { self.page_cuts.push((r, t.s.clone())) } else { self.cuts.push((r, t.s.clone())) }
-            }
-        }
     }
 }

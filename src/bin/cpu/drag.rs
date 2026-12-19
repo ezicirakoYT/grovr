@@ -244,9 +244,8 @@ impl App {
         self.paging = false;
         (self.w, self.h) = (cw, ch);
         self.rect(0.0, 0.0, cw, ch, 0x000000); // what the mask leaves out; the shadow's colour
-        let mut texts: Vec<Text> = Vec::new();
         let front = |me: &mut Self, mask: &mut ts::Pixmap, al: u64, cx: f32, cy: f32, size: f32, rot: f32, dim: f32, shadow: bool| me.drag_cover(mask, al, cx, cy, size, rot, dim, shadow);
-        let badge_at = |me: &mut Self, mask: &mut ts::Pixmap, texts: &mut Vec<Text>, rx: f32, ty: f32| {
+        let badge_at = |me: &mut Self, mask: &mut ts::Pixmap, rx: f32, ty: f32| {
             if n < 2 { return; }
             let t = w16(&thousands(n));
             let tw = me.text_w(&t, F_SEMI);
@@ -254,7 +253,7 @@ impl App {
             let (l, top) = (rx - bw / 2.0 - 4.0, ty - bh / 2.0 + 4.0);
             me.rrect(l, top, l + bw, top + bh, bh / 2.0, 0xececec, 255);
             mask_rrect(mask, l, top, l + bw, top + bh, bh / 2.0, 1.0, me.s, ts::Transform::identity());
-            texts.push(Text { s: t, font: F_SEMI, r: (l, top, l + bw, top + bh), color: 0x141414, right: false, spacing: false }.centered(tw));
+            me.text(Text { s: t, font: F_SEMI, r: (l, top, l + bw, top + bh), color: 0x141414, right: false, spacing: false }.centered(tw));
         };
         let (size, cx, cy) = (108.0, cw / 2.0 - 2.0, ch / 2.0 + 8.0);
         // the pile behind: the next albums' covers, else the same one, darker
@@ -264,8 +263,8 @@ impl App {
             front(self, &mut mask, back(1), cx + 9.0, cy - 4.0, size, 6.0, 0.75, true);
         }
         front(self, &mut mask, albums[0], cx, cy, size, 0.0, 1.0, true);
-        badge_at(self, &mut mask, &mut texts, cx + size / 2.0 + 6.0, cy - size / 2.0 - 4.0);
-        self.flush(&mut texts);
+        badge_at(self, &mut mask, cx + size / 2.0 + 6.0, cy - size / 2.0 - 4.0);
+        self.flush();
         // premultiplied: the drawing's colour times the mask's cover, all a little see-through
         const OPACITY: f32 = 0.9;
         let px = self.px();

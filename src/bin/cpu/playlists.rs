@@ -63,12 +63,12 @@ pub(crate) struct PlState {
     rows: RefCell<Option<Rc<Vec<PlRow>>>>, // every playlist (deleted imports left out), by name; None: read again
     sel: Option<u64>,                      // the chosen playlist (else the first)
     edit: Option<Edit>,
-    sub: bool,                  // the Add to playlist submenu is open
+    pub(crate) sub: bool,       // the Add to playlist submenu is open
     ctx_pl: Option<u64>,        // the playlist a list row's menu is about
     ctx_row: Option<(u64, u64)>, // the playlist row a track menu was opened on: (track, position)
     drag: Option<RowDrag>,
     ready: bool,                // tables made, the last choice read back
-    test_sub: bool,             // RT_PLSUB: the bench shows the submenu open
+    pub(crate) test_sub: bool,             // RT_PLSUB: the bench shows the submenu open
     fits: RefCell<HashMap<(Vec<u16>, usize, u32), Vec<u16>>>, // names shortened in the middle, by (name, font, width)
     secs: RefCell<HashMap<u64, f64>>, // playlists' total lengths, summed when shown
     made: RefCell<HashMap<u64, Rc<Vec<u64>>>>, // the made lists' tracks (smart, saved searches), until something changes
@@ -602,16 +602,11 @@ impl App {
         v.into_iter().find_map(|(j, ry)| (y >= sy + ry && y < sy + ry + ITEM_H).then_some(j))
     }
     /// After the menu's own rows: the arrow on "Add to playlist" and, while it's open, the submenu.
-    pub(crate) unsafe fn draw_pl_sub(&mut self, texts: &mut Vec<Text>, mx: f32, my: f32, rows: &[(usize, f32)]) {
+    pub(crate) unsafe fn draw_pl_sub(&mut self, mx: f32, my: f32, rows: &[(usize, f32)]) {
         let Some(ai) = self.ctx.as_ref().and_then(|m| m.items.iter().position(|i| i.1 == Act::AddTo)) else { return };
-        // it opens on hovering its item and closes on hovering another of the menu's (the bench's look: a playlist lit)
-        if self.pl.test_sub { self.hot = Hot::Ctx(SUB + 1); }
-        if let Hot::Ctx(h) = self.hot { if h == ai { self.pl.sub = true; } else if h < SUB { self.pl.sub = false; } }
+        // (whether it's open, and its item lit: draw_ctx)
         let Some(&(_, ry)) = rows.iter().find(|r| r.0 == ai) else { return };
-        let open = self.pl.sub || self.pl.test_sub;
-        if open && self.hot != Hot::Ctx(ai) { self.rrect(mx + 6.0, my + ry, mx + CTX_W - 6.0, my + ry + ITEM_H, 5.0, 0x2a2a2a, 255); }
         self.icon(&ics().more, mx + CTX_W - 26.0, my + ry + 11.0, 10.0, T2);
-        self.flush(texts); // the menu's names first: the submenu may lie over its edge
         let Some((x, y, v, hh)) = self.sub_geo(mx, my, rows) else { return };
         let sw = self.sub_w();
         for k in (1..=4).rev() {
@@ -626,16 +621,16 @@ impl App {
             let editing = j == 0 && self.pl.edit.as_ref().is_some_and(|e| e.target == Target::Menu);
             if editing {
                 self.rrect(x + 8.0, iy + 2.0, x + sw - 8.0, iy + ITEM_H - 2.0, 5.0, 0x2c2c2c, 255);
-                self.field(texts, x + 18.0, iy, x + sw - 18.0, ITEM_H, F_BODY);
+                self.field(x + 18.0, iy, x + sw - 18.0, ITEM_H, F_BODY);
                 continue;
             }
             if self.hot == Hot::Ctx(SUB + j) { self.rrect(x + 6.0, iy, x + sw - 6.0, iy + ITEM_H, 5.0, 0x2a2a2a, 255); }
             let name = if j == 0 { w16("New playlist…") } else { self.fit_middle(&all[j - 1].name, F_BODY, sw - 38.0) };
-            texts.push(Text { s: name, font: F_BODY, r: (x + 18.0, iy, x + sw - 18.0, iy + ITEM_H), color: T1, right: false, spacing: false });
+            self.text(Text { s: name, font: F_BODY, r: (x + 18.0, iy, x + sw - 18.0, iy + ITEM_H), color: T1, right: false, spacing: false });
         }
     }
     /// The name being typed, in [l, r) at y (h tall): its text (all of it lit when chosen whole) and the caret.
-    unsafe fn field(&mut self, texts: &mut Vec<Text>, l: f32, y: f32, r: f32, h: f32, font: usize) {
+    unsafe fn field(&mut self, l: f32, y: f32, r: f32, h: f32, font: usize) {
         let Some(e) = &self.pl.edit else { return };
         let (text, caret, sel_all, on) = (e.text.clone(), e.caret.min(e.text.len()), e.sel_all, Self::caret_on(e));
         let tw = self.text_w(&text, font);
@@ -643,7 +638,7 @@ impl App {
         let cy = y + h / 2.0;
         if sel_all && !text.is_empty() { self.rect(l - 1.0, cy - fh, (l + tw + 1.0).min(r), cy + fh, 0x3a3a3a); }
         if !sel_all && on { let cx = (l + self.text_w(&text[..caret], font)).min(r - 1.0); self.rect(cx, cy - fh + 1.0, cx + 1.0, cy + fh - 1.0, T1); }
-        texts.push(Text { s: text, font, r: (l, y, r, y + h), color: T1, right: false, spacing: false });
+        self.text(Text { s: text, font, r: (l, y, r, y + h), color: T1, right: false, spacing: false });
     }
     /// A click on one of the submenu's rows: name a new playlist (typed in place), or add to one.
     pub(crate) fn pl_sub_click(&mut self, j: usize) {
@@ -659,13 +654,14 @@ impl App {
     // ---------- the page
 
     /// The files the last scan couldn't read: their names, folders and why, so they can be found and fixed.
-    unsafe fn pl_unreadable(&mut self, texts: &mut Vec<Text>, x0: f32, cw: f32, bottom: f32, ix: f32, iw: f32) {
+    unsafe fn pl_unreadable(&mut self, x0: f32, cw: f32, bottom: f32, ix: f32, iw: f32) {
         let probs = self.lib.problems();
         let n = probs.len() as u64;
         let rows_top = PL_HEAD;
         let step = self.fx(ROW_TRK);
         self.scroller(Region::Main, x0, rows_top, cw - x0, bottom - rows_top, n as Fx * step + self.fx(16.0));
         let v = self.view(Region::Main, rows_top, bottom);
+        self.text_clip = Some((rows_top, bottom)); // the rows' text cut at the header's edge
         let (tx0, tx1) = (x0 + TABLE_L, cw - TABLE_R);
         let cols = Self::columns(tx0, tx1, &[(1.6, true, false), (2.2, true, false), (120.0, false, false)]);
         let (first, last) = self.rows_visible(&v, 0, step, n);
@@ -674,17 +670,15 @@ impl App {
             let y = v.y(i as Fx * step);
             let path = Path::new(p);
             let cells = vec![(w16(&path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()), T1), (w16(&path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()), T2), (w16(why), T2)];
-            self.table_row(&cols, tx0, tx1, y, rows_top, bottom, false, false, cells, texts);
+            self.table_row(&cols, tx0, tx1, y, rows_top, bottom, false, false, cells);
         }
-        self.text_clip = Some((rows_top, bottom));
-        self.flush(texts);
         self.text_clip = Some((TOP, bottom));
-        texts.push(Text { s: w16("Unreadable files"), font: F_ARTIST, r: (ix, HEAD_Y, ix + iw, HEAD_Y + 34.0), color: T1, right: false, spacing: false });
-        texts.push(Text { s: w16(&format!("Library health · {} file{} the last scan couldn't read · fix or remove them, then rescan", thousands(n), if n == 1 { "" } else { "s" })), font: F_BODY, r: (ix, HEAD_Y + 36.0, ix + iw, HEAD_Y + 56.0), color: T2, right: false, spacing: false });
-        self.table_header(&cols, &["File", "Folder", "Problem"], tx0, tx1, HEAD_Y + 70.0, texts);
+        self.text(Text { s: w16("Unreadable files"), font: F_ARTIST, r: (ix, HEAD_Y, ix + iw, HEAD_Y + 34.0), color: T1, right: false, spacing: false });
+        self.text(Text { s: w16(&format!("Library health · {} file{} the last scan couldn't read · fix or remove them, then rescan", thousands(n), if n == 1 { "" } else { "s" })), font: F_BODY, r: (ix, HEAD_Y + 36.0, ix + iw, HEAD_Y + 56.0), color: T2, right: false, spacing: false });
+        self.table_header(&cols, &["File", "Folder", "Problem"], tx0, tx1, HEAD_Y + 70.0);
     }
 
-    pub(crate) unsafe fn page_playlists(&mut self, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn page_playlists(&mut self) {
         self.pl_ready();
         let (cw, bottom) = (self.content_w(), self.h - BAR);
         let entries = self.pl_entries();
@@ -709,14 +703,14 @@ impl App {
             let r = match &entries[k as usize] {
                 Entry::Head(t) => {
                     // a section's name, small and quiet, sitting low in its row
-                    if v.inside(y, y + ROW_LIST) { texts.push(Text { s: w16(t), font: F_CAPS, r: (18.0, y + 10.0, LIST_W - 18.0, y + ROW_LIST), color: T3, right: false, spacing: true }); }
+                    if v.inside(y, y + ROW_LIST) { self.text(Text { s: w16(t), font: F_CAPS, r: (18.0, y + 10.0, LIST_W - 18.0, y + ROW_LIST), color: T3, right: false, spacing: true }); }
                     continue;
                 }
                 Entry::New => {
                     self.hit((4.0, y.max(TOP), LIST_W - 4.0, ROW_LIST), Click::Pl(PlClick::New));
                     if v.inside(y, y + ROW_LIST) {
                         self.page_icon(&ic.plus, 17.0, y + 9.0, 16.0, T2);
-                        texts.push(Text { s: w16("New playlist"), font: F_BODY, r: (46.0, y, LIST_W - 18.0, y + ROW_LIST), color: T2, right: false, spacing: false });
+                        self.text(Text { s: w16("New playlist"), font: F_BODY, r: (46.0, y, LIST_W - 18.0, y + ROW_LIST), color: T2, right: false, spacing: false });
                     }
                     continue;
                 }
@@ -738,25 +732,24 @@ impl App {
             self.page_icon(icon, 17.0, y + 9.0, 16.0, if on { T2 } else { T3 });
             let count = w16(&thousands(r.n));
             let cw_ = self.text_w(&count, F_SMALL);
-            texts.push(Text { s: count, font: F_SMALL, r: (LIST_W - 18.0 - cw_ - 4.0, y, LIST_W - 18.0, y + ROW_LIST), color: if on { T2 } else { T3 }, right: true, spacing: false });
+            self.text(Text { s: count, font: F_SMALL, r: (LIST_W - 18.0 - cw_ - 4.0, y, LIST_W - 18.0, y + ROW_LIST), color: if on { T2 } else { T3 }, right: true, spacing: false });
             let name = self.fit_middle(&r.name, F_BODY, LIST_W - 18.0 - cw_ - 10.0 - 46.0 - 2.0);
-            texts.push(Text { s: name, font: F_BODY, r: (46.0, y, LIST_W - 18.0 - cw_ - 10.0, y + ROW_LIST), color: T1, right: false, spacing: false });
+            self.text(Text { s: name, font: F_BODY, r: (46.0, y, LIST_W - 18.0 - cw_ - 10.0, y + ROW_LIST), color: T1, right: false, spacing: false });
         }
-        self.flush(texts); // the list's names before the table's clip
         let (x0, dw) = (LIST_W, cw - LIST_W);
         let (ix, iw) = (x0 + PAD, dw - 2.0 * PAD);
         let Some(cur) = cur else {
-            if !self.query.is_empty() { self.empty(texts, ix, TOP + GRID_TOP, iw, "playlists"); return; }
+            if !self.query.is_empty() { self.empty(ix, TOP + GRID_TOP, iw, "playlists"); return; }
             // nothing yet: one calm line of what to do, centred in the page
             let cx = x0 + dw / 2.0;
             let cy = TOP + (bottom - TOP) * 0.36;
             let (a, b) = (w16("No playlists yet"), w16("Start one with New playlist, or right-click any track and choose Add to playlist."));
             let (aw, bw) = (self.text_w(&a, F_SIDE_H), self.text_w(&b, F_BODY));
-            texts.push(Text { s: a, font: F_SIDE_H, r: (cx - aw / 2.0 - 1.0, cy, cx + aw / 2.0 + 1.0, cy + 22.0), color: T1, right: false, spacing: false });
-            texts.push(Text { s: b, font: F_BODY, r: ((cx - bw / 2.0 - 1.0).max(ix), cy + 28.0, (cx + bw / 2.0 + 1.0).min(ix + iw), cy + 48.0), color: T2, right: false, spacing: false });
+            self.text(Text { s: a, font: F_SIDE_H, r: (cx - aw / 2.0 - 1.0, cy, cx + aw / 2.0 + 1.0, cy + 22.0), color: T1, right: false, spacing: false });
+            self.text(Text { s: b, font: F_BODY, r: ((cx - bw / 2.0 - 1.0).max(ix), cy + 28.0, (cx + bw / 2.0 + 1.0).min(ix + iw), cy + 48.0), color: T2, right: false, spacing: false });
             return;
         };
-        if cur.kind == Kind::Unreadable { self.pl_unreadable(texts, x0, cw, bottom, ix, iw); return; }
+        if cur.kind == Kind::Unreadable { self.pl_unreadable(x0, cw, bottom, ix, iw); return; }
         // the table: the Tracks tab's, under the playlist's name
         let rows_top = PL_HEAD;
         let n = cur.n;
@@ -765,6 +758,7 @@ impl App {
         // a little room after the last row (none needed when they all fit: no scrollbar for a short playlist)
         self.scroller(Region::Main, x0, rows_top, dw, bottom - rows_top, n as Fx * step + self.fx(16.0));
         let v = self.view(Region::Main, rows_top, bottom);
+        self.text_clip = Some((rows_top, bottom)); // the rows' text cut at the header's edge
         let (tx0, tx1) = (x0 + TABLE_L, cw - TABLE_R);
         let cols = Self::columns(tx0, tx1, &[(2.0, true, false), (1.2, true, false), (1.5, true, false), (48.0, false, true), (64.0, false, false)]);
         let (first, last) = self.rows_visible(&v, 0, step, n);
@@ -777,7 +771,7 @@ impl App {
             let album = self.lib.album(tr.album).title.clone();
             let cells = vec![(w16(&tr.title), T1), (w16(&tr.artist), T2), (w16(&album), T2), (w16(&fmt_time(tr.secs)), T2), (w16(&tr.format), T2)];
             let sel = self.selected.contains(&t);
-            self.table_row(&cols, tx0, tx1, y, rows_top, bottom, sel, t == playing, cells, texts);
+            self.table_row(&cols, tx0, tx1, y, rows_top, bottom, sel, t == playing, cells);
         }
         // rows being dragged: a line in the gap they'd drop into
         if let Some(to) = self.pl.drag.as_ref().filter(|d| d.moved).and_then(|d| d.to) {
@@ -793,11 +787,9 @@ impl App {
                 Kind::Search(_) => "Nothing in the library matches this search right now.",
                 _ => "This playlist is empty. Right-click any track and choose Add to playlist.",
             };
-            texts.push(Text { s: w16(why), font: F_BODY, r: (tx0, rows_top + 6.0, tx1, rows_top + 28.0), color: T2, right: false, spacing: false });
+            self.text(Text { s: w16(why), font: F_BODY, r: (tx0, rows_top + 6.0, tx1, rows_top + 28.0), color: T2, right: false, spacing: false });
         }
-        // the rows slide under the header; it is drawn over them
-        self.text_clip = Some((rows_top, bottom));
-        self.flush(texts);
+        // the rows slid under the header (their text cut at its edge); it is drawn over them
         self.text_clip = Some((TOP, bottom));
         // the name (or the field it's being renamed in), play beside it, then what's in it
         let renaming = self.pl.edit.as_ref().is_some_and(|e| e.target == Target::Rename(cur.id));
@@ -806,12 +798,12 @@ impl App {
             let fw = (tw + 28.0).max(300.0).min(iw - 40.0);
             self.rrect(ix - 10.0, HEAD_Y - 1.0, ix + fw, HEAD_Y + 35.0, 5.0, 0x1c1c1c, 255);
             self.hit((ix - 10.0, HEAD_Y - 1.0, fw + 10.0, 36.0), Click::Pl(PlClick::Field));
-            self.field(texts, ix, HEAD_Y, ix + fw - 12.0, 34.0, F_ARTIST);
+            self.field(ix, HEAD_Y, ix + fw - 12.0, 34.0, F_ARTIST);
             ix + fw
         } else {
             let name = w16(&cur.name);
             let nw = self.text_w(&name, F_ARTIST).min(iw - 40.0);
-            texts.push(Text { s: name, font: F_ARTIST, r: (ix, HEAD_Y, ix + nw + 2.0, HEAD_Y + 34.0), color: T1, right: false, spacing: false });
+            self.text(Text { s: name, font: F_ARTIST, r: (ix, HEAD_Y, ix + nw + 2.0, HEAD_Y + 34.0), color: T1, right: false, spacing: false });
             ix + nw
         };
         if n > 0 {
@@ -826,8 +818,8 @@ impl App {
             _ => {}
         }
         if let Some(f) = Path::new(&cur.src).file_name() { line.push(format!("from {}", f.to_string_lossy())); }
-        texts.push(Text { s: w16(&line.join(" · ")), font: F_BODY, r: (ix, HEAD_Y + 36.0, ix + iw, HEAD_Y + 56.0), color: T2, right: false, spacing: false });
-        if n > 0 { self.table_header(&cols, &["Title", "Artist", "Album", "Time", "Format"], tx0, tx1, HEAD_Y + 70.0, texts); }
+        self.text(Text { s: w16(&line.join(" · ")), font: F_BODY, r: (ix, HEAD_Y + 36.0, ix + iw, HEAD_Y + 56.0), color: T2, right: false, spacing: false });
+        if n > 0 { self.table_header(&cols, &["Title", "Artist", "Album", "Time", "Format"], tx0, tx1, HEAD_Y + 70.0); }
     }
 }
 

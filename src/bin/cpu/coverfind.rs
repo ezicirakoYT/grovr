@@ -210,7 +210,7 @@ impl App {
         ((l, t, r, b), (gl, gt, side, gap))
     }
     /// The card, over everything.
-    pub(crate) unsafe fn draw_find(&mut self, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn draw_find(&mut self) {
         let ((l, t, r, b), (gl, gt, side, gap)) = self.find_geo();
         let s = self.s;
         let px = (side * s).round() as u32;
@@ -232,29 +232,29 @@ impl App {
         let Some(f) = &self.find else { return };
         let (album, n, saving, sel) = (f.album, f.tracks.len(), f.saving, f.sel);
         let sub = [f.title.as_str(), f.artist.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" \u{00b7} ") + &format!(" \u{00b7} {n} track{}", if n == 1 { "" } else { "s" });
-        self.card_frame(texts, (l, t, r, b), "Find a cover", &sub, saving.is_none().then_some(Click::CoverCancel));
+        self.card_frame((l, t, r, b), "Find a cover", &sub, saving.is_none().then_some(Click::CoverCancel));
         // the search box (it has the keys) and its button
         let fy = t + 80.0;
         let bx = r - 28.0 - self.button_w("Search", false);
         let q = self.find.as_mut().map(|f| std::mem::take(&mut f.query)).unwrap_or_default();
-        self.line_box(texts, &q, l + 28.0, fy, bx - 10.0);
+        self.line_box(&q, l + 28.0, fy, bx - 10.0);
         if let Some(f) = &mut self.find { f.query = q; }
-        self.card_button(texts, bx, fy, "Search", false, saving.is_none(), Click::CoverSearch);
+        self.card_button(bx, fy, "Search", false, saving.is_none(), Click::CoverSearch);
         // the grid: the current cover, then what was found (best first), then where more is still coming
         let tile = |i: usize| (gl + (i % 5) as f32 * (side + gap), gt + (i / 5) as f32 * (side + 38.0 + gap));
         let (x, y) = tile(0);
         if self.lib.album(album).cover.is_some() { self.small_cover(album, x, y, side); } else {
             self.rrect(x, y, x + side, y + side, 4.0, 0x262626, 255);
-            texts.push(Text { s: w16("No cover"), font: F_BODY, r: (x, y, x + side, y + side), color: T3, right: false, spacing: false }.centered(self.text_w(&w16("No cover"), F_BODY)));
+            self.text(Text { s: w16("No cover"), font: F_BODY, r: (x, y, x + side, y + side), color: T3, right: false, spacing: false }.centered(self.text_w(&w16("No cover"), F_BODY)));
         }
-        texts.push(Text { s: w16("Current cover"), font: F_SMALL12, r: (x, y + side + 6.0, x + side, y + side + 22.0), color: T2, right: false, spacing: false });
+        self.text(Text { s: w16("Current cover"), font: F_SMALL12, r: (x, y + side + 6.0, x + side, y + side + 22.0), color: T2, right: false, spacing: false });
         for (i, (key, src, title, w, h)) in shown.iter().enumerate() {
             let (x, y) = tile(i + 1);
             if sel == Some(*key) { self.rrect(x - 3.0, y - 3.0, x + side + 3.0, y + side + 3.0, 6.0, 0xdedede, 255); self.rrect(x - 1.0, y - 1.0, x + side + 1.0, y + side + 1.0, 5.0, 0x1c1c1c, 255); }
             if let Some(pm) = self.find.as_ref().and_then(|f| f.scaled.get(&(*key, px))) { self.draw_pix(pm, x, y); }
             let size = if w == h { format!("{w} px \u{00b7} {src}") } else { format!("{w} \u{00d7} {h} \u{00b7} {src}") };
-            texts.push(Text { s: w16(&size), font: F_SMALL12, r: (x, y + side + 6.0, x + side, y + side + 22.0), color: if sel == Some(*key) { T1 } else { T2 }, right: false, spacing: false });
-            texts.push(Text { s: w16(title), font: F_SMALL12, r: (x, y + side + 22.0, x + side, y + side + 38.0), color: T3, right: false, spacing: false });
+            self.text(Text { s: w16(&size), font: F_SMALL12, r: (x, y + side + 6.0, x + side, y + side + 22.0), color: if sel == Some(*key) { T1 } else { T2 }, right: false, spacing: false });
+            self.text(Text { s: w16(title), font: F_SMALL12, r: (x, y + side + 22.0, x + side, y + side + 38.0), color: T3, right: false, spacing: false });
             if saving.is_none() { self.hit((x, y, side, side + 38.0), Click::CoverTile(i as u8)); }
         }
         if busy && shown.len() < SHOWN {
@@ -263,27 +263,27 @@ impl App {
                 self.rrect(x, y, x + side, y + side, 4.0, 0x222222, 255);
             }
             let (x, y) = tile(shown.len() + 1);
-            texts.push(Text { s: w16("Searching\u{2026}"), font: F_SMALL12, r: (x, y, x + side, y + side), color: T3, right: false, spacing: false }.centered(self.text_w(&w16("Searching\u{2026}"), F_SMALL12)));
+            self.text(Text { s: w16("Searching\u{2026}"), font: F_SMALL12, r: (x, y, x + side, y + side), color: T3, right: false, spacing: false }.centered(self.text_w(&w16("Searching\u{2026}"), F_SMALL12)));
         } else if shown.is_empty() {
             let (x, y) = tile(1);
             let why = if failed.len() == SOURCES.len() { "Couldn't reach iTunes, Deezer or MusicBrainz. Check the connection and search again." } else { "No covers found. Try fewer words, or just the album's name." };
-            texts.push(Text { s: w16(why), font: F_BODY, r: (x, y, r - 28.0, y + side), color: T2, right: false, spacing: false });
+            self.text(Text { s: w16(why), font: F_BODY, r: (x, y, r - 28.0, y + side), color: T2, right: false, spacing: false });
         }
         // at the bottom: the next album without a cover, how it's going, Cancel and Use this cover
         let by = b - 28.0 - 32.0;
         let ux = r - 28.0 - self.button_w("Use this cover", true);
         let cx = ux - 10.0 - self.button_w("Cancel", false);
         let next_w = self.button_w("Next without a cover", false);
-        self.card_button(texts, ux, by, "Use this cover", true, sel.is_some() && saving.is_none(), Click::CoverUse);
-        self.card_button(texts, cx, by, "Cancel", false, saving.is_none(), Click::CoverCancel);
-        self.card_button(texts, l + 28.0, by, "Next without a cover", false, saving.is_none(), Click::CoverNext);
+        self.card_button(ux, by, "Use this cover", true, sel.is_some() && saving.is_none(), Click::CoverUse);
+        self.card_button(cx, by, "Cancel", false, saving.is_none(), Click::CoverCancel);
+        self.card_button(l + 28.0, by, "Next without a cover", false, saving.is_none(), Click::CoverNext);
         let msg = match (saving, &self.find) {
             (Some((d, tt)), _) => format!("Saving into {d} of {tt} files\u{2026}"),
             (None, Some(f)) if !f.msg.is_empty() => f.msg.clone(),
             _ if !failed.is_empty() && !shown.is_empty() => format!("Couldn't reach {}.", failed.join(" or ")),
             _ => String::new(),
         };
-        if !msg.is_empty() { texts.push(Text { s: w16(&msg), font: F_SMALL12, r: (l + 28.0 + next_w + 16.0, by, cx - 16.0, by + 32.0), color: T2, right: false, spacing: false }); }
+        if !msg.is_empty() { self.text(Text { s: w16(&msg), font: F_SMALL12, r: (l + 28.0 + next_w + 16.0, by, cx - 16.0, by + 32.0), color: T2, right: false, spacing: false }); }
     }
     /// A picture at its own size at (x, y) DIPs, its corners rounded.
     pub(crate) unsafe fn draw_pix(&self, pm: &ts::Pixmap, x: f32, y: f32) {

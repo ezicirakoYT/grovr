@@ -263,16 +263,17 @@ impl App {
     // ---------- drawing the box
 
     /// The search field: placeholder or the text (scrolled to keep the caret in view), the selection, the caret, ×.
-    pub(crate) unsafe fn draw_search(&mut self, texts: Option<&mut Vec<Text>>) {
+    /// `alone`: only the box is drawn (its text straight, uncached, and painted now).
+    pub(crate) unsafe fn draw_search(&mut self, alone: bool) {
         let (sl, sr, _) = self.search_box();
         self.rrect(sl, TY - 13.0, sr, TY + 13.0, 5.0, if self.focus { 0x222222 } else { 0x1c1c1c }, 255);
         if self.focus && self.sug_visible() { self.rrect(sl, TY + 5.0, sr, TY + 13.0, 0.0, 0x222222, 255); } // joined to the panel below
         self.icon(&self.ic.search, sl + 9.0, TY - 8.0, 16.0, if self.focus { T2 } else { T3 });
         let (tx, rx) = self.q_area();
-        let mut t: Vec<Text> = Vec::new();
+        self.text_direct.set(alone);
         if self.query.is_empty() {
-            t.push(Text { s: w16("Ctrl+F"), font: F_SMALL, r: (sr - 70.0, TY - 13.0, sr - 10.0, TY + 13.0), color: T3, right: true, spacing: false });
-            t.push(Text { s: w16("Search library"), font: F_BODY, r: (tx, TY - 13.0, rx, TY + 13.0), color: T3, right: false, spacing: false });
+            self.text(Text { s: w16("Ctrl+F"), font: F_SMALL, r: (sr - 70.0, TY - 13.0, sr - 10.0, TY + 13.0), color: T3, right: true, spacing: false });
+            self.text(Text { s: w16("Search library"), font: F_BODY, r: (tx, TY - 13.0, rx, TY + 13.0), color: T3, right: false, spacing: false });
         } else {
             // scroll: the caret in view, and no empty room at the end while there's hidden text before
             let avail = rx - tx - 2.0;
@@ -288,21 +289,22 @@ impl App {
                 let (xa, xb) = (px(self, a), px(self, b).min(rx));
                 if xb > xa { self.rect(xa, TY - 9.0, xb, TY + 9.0, 0x3d4a5c); }
             }
-            t.push(Text { s: self.query[f..].to_vec(), font: F_BODY, r: (tx, TY - 13.0, rx, TY + 13.0), color: T1, right: false, spacing: false });
+            self.text(Text { s: self.query[f..].to_vec(), font: F_BODY, r: (tx, TY - 13.0, rx, TY + 13.0), color: T1, right: false, spacing: false });
             self.icon(&self.ic.close16, sr - 23.0, TY - 7.0, 14.0, T3);
             if self.focus && self.caret_on && self.q_sel().is_none() {
                 let cx = px(self, caret).min(rx);
                 self.rect(cx, TY - 8.0, cx + 1.0, TY + 8.0, T1);
             }
         }
-        match texts { Some(v) => v.extend(t), None => self.draw_texts(&t) }
+        self.text_direct.set(false);
+        if alone { self.flush(); }
     }
     /// Only the search box (the caret blinking): returns the pixels to repaint.
     pub(crate) unsafe fn render_search(&mut self) -> RECT {
         let (sl, sr, _) = self.search_box();
         self.rect(sl - 2.0, TY - 15.0, sr + 2.0, TY + 13.0, BAR_TONE);
         if !(self.focus && self.sug_visible()) { self.rect(sl - 2.0, TY + 13.0, sr + 2.0, TY + 15.0, BAR_TONE); }
-        self.draw_search(None);
+        self.draw_search(true);
         let s = self.s;
         RECT { left: ((sl - 2.0) * s) as i32, top: ((TY - 15.0) * s) as i32, right: ((sr + 2.0) * s).ceil() as i32, bottom: ((TY + 15.0) * s).ceil() as i32 }
     }
@@ -474,7 +476,7 @@ impl App {
     }
 
     /// The suggestions, under the box, over everything.
-    pub(crate) unsafe fn draw_suggest(&mut self, texts: &mut Vec<Text>) {
+    pub(crate) unsafe fn draw_suggest(&mut self) {
         self.sb.rows.clear();
         self.sb.panel = None;
         if !self.sug_visible() { return; }
@@ -541,15 +543,15 @@ impl App {
             let h = lh(l);
             match l {
                 Line::Head(name) => {
-                    texts.push(Text { s: w16(&name.to_uppercase()), font: F_CAPS, r: (lx + 8.0, y + 6.0, rx, y + h), color: T3, right: false, spacing: true });
+                    self.text(Text { s: w16(&name.to_uppercase()), font: F_CAPS, r: (lx + 8.0, y + 6.0, rx, y + h), color: T3, right: false, spacing: true });
                 }
                 Line::Hint => {
                     self.rect(lx + 8.0, y + 4.0, rx - 8.0, y + 5.0, 0x2e2e2e);
-                    texts.push(Text { s: w16("Filters:  artist:  album:  year:2010  format:flac  rating>=4  is:loved  lyrics:"), font: F_SMALL12, r: (lx + 8.0, y + 6.0, rx - 8.0, y + h), color: T3, right: false, spacing: false });
+                    self.text(Text { s: w16("Filters:  artist:  album:  year:2010  format:flac  rating>=4  is:loved  lyrics:"), font: F_SMALL12, r: (lx + 8.0, y + 6.0, rx - 8.0, y + h), color: T3, right: false, spacing: false });
                 }
                 Line::Note(a, b) => {
-                    texts.push(Text { s: w16(a), font: F_BODY, r: (lx + 8.0, y + 10.0, rx - 8.0, y + 32.0), color: T1, right: false, spacing: false });
-                    texts.push(Text { s: w16(b), font: F_SMALL, r: (lx + 8.0, y + 32.0, rx - 8.0, y + 52.0), color: T3, right: false, spacing: false });
+                    self.text(Text { s: w16(a), font: F_BODY, r: (lx + 8.0, y + 10.0, rx - 8.0, y + 32.0), color: T1, right: false, spacing: false });
+                    self.text(Text { s: w16(b), font: F_SMALL, r: (lx + 8.0, y + 32.0, rx - 8.0, y + 52.0), color: T3, right: false, spacing: false });
                 }
                 Line::Item(i, _) => {
                     let i = *i;
@@ -568,17 +570,17 @@ impl App {
                                 self.icon(&self.ic.close16, rx - 26.0, y + (h - 12.0) / 2.0, 12.0, T3);
                                 self.hit((rx - 32.0, y, 28.0, h), Click::RecentDel(i as u8));
                             }
-                            texts.push(Text { s: w16(q), font: F_BODY, r: (ax + 26.0, y, rx - 36.0, y + h), color: T1, right: false, spacing: false });
+                            self.text(Text { s: w16(q), font: F_BODY, r: (ax + 26.0, y, rx - 36.0, y + h), color: T1, right: false, spacing: false });
                             y += h; continue;
                         }
                         Sug::All => {
-                            texts.push(Text { s: w16(&format!("See all results for \u{201c}{}\u{201d}", String::from_utf16_lossy(&self.query).trim())), font: F_BODY, r: (ax + 26.0, y, rx - 60.0, y + h), color: T2, right: false, spacing: false });
+                            self.text(Text { s: w16(&format!("See all results for \u{201c}{}\u{201d}", String::from_utf16_lossy(&self.query).trim())), font: F_BODY, r: (ax + 26.0, y, rx - 60.0, y + h), color: T2, right: false, spacing: false });
                             self.icon(&self.ic.search, ax + 2.0, y + (h - 14.0) / 2.0, 14.0, T3);
-                            texts.push(Text { s: w16("Enter"), font: F_SMALL12, r: (rx - 60.0, y, rx - 10.0, y + h), color: T3, right: true, spacing: false });
+                            self.text(Text { s: w16("Enter"), font: F_SMALL12, r: (rx - 60.0, y, rx - 10.0, y + h), color: T3, right: true, spacing: false });
                             y += h; continue;
                         }
                         Sug::Save => {
-                            texts.push(Text { s: w16("Save as smart playlist"), font: F_BODY, r: (ax + 26.0, y, rx - 60.0, y + h), color: T2, right: false, spacing: false });
+                            self.text(Text { s: w16("Save as smart playlist"), font: F_BODY, r: (ax + 26.0, y, rx - 60.0, y + h), color: T2, right: false, spacing: false });
                             self.rrect(ax + 3.0, y + h / 2.0 - 0.75, ax + 15.0, y + h / 2.0 + 0.75, 0.5, T3, 255);
                             self.rrect(ax + 8.25, y + h / 2.0 - 6.0, ax + 9.75, y + h / 2.0 + 6.0, 0.5, T3, 255);
                             y += h; continue;
@@ -613,10 +615,10 @@ impl App {
                     let mid = y + h / 2.0;
                     let r = (tx, mid - 18.0, tr_, mid + 1.0);
                     self.marks_in(&w16(&title), F_BODY, r, &marks, None);
-                    texts.push(Text { s: w16(&title), font: F_BODY, r, color: T1, right: false, spacing: false });
+                    self.text(Text { s: w16(&title), font: F_BODY, r, color: T1, right: false, spacing: false });
                     let sub = sub.split(" \u{00b7} ").skip(if matches!(items[i], Sug::Lyric(..)) { 0 } else { 1 }).collect::<Vec<_>>().join(" \u{00b7} ");
-                    texts.push(Text { s: w16(&sub), font: F_SMALL, r: (tx, mid + 1.0, tr_, mid + 19.0), color: T3, right: false, spacing: false });
-                    if !right.is_empty() { texts.push(Text { s: w16(&right), font: F_SMALL, r: (rx - 10.0 - rw, y, rx - 10.0, y + h), color: T3, right: true, spacing: false }); }
+                    self.text(Text { s: w16(&sub), font: F_SMALL, r: (tx, mid + 1.0, tr_, mid + 19.0), color: T3, right: false, spacing: false });
+                    if !right.is_empty() { self.text(Text { s: w16(&right), font: F_SMALL, r: (rx - 10.0 - rw, y, rx - 10.0, y + h), color: T3, right: true, spacing: false }); }
                 }
             }
             y += h;
