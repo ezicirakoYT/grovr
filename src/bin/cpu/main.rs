@@ -667,9 +667,10 @@ enum Drag { Seek, Vol, Eq(u8), Thumb(Region, f32), Rows, Text, Queue }
 
 /// The right-click menu: where it opens, its items, the tracks it acts on, the album they're from, and whether it's a
 /// whole album (a cover) rather than chosen rows.
-struct CtxMenu { x: f32, y: f32, items: Vec<(&'static str, Act)>, tracks: Vec<u64>, album: u64, whole: bool }
+/// qi: the queue row it was opened on (the side pane's Queue), if it was.
+struct CtxMenu { x: f32, y: f32, items: Vec<(&'static str, Act)>, tracks: Vec<u64>, album: u64, whole: bool, qi: Option<u64> }
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Act { Play, PlayNext, Queue, Album, Artist, Folder, AddTo, Unlist, Rename, Delete, Dj(u8), Tags, FindCover, FindLyrics, FindTags }
+enum Act { Play, PlayNext, Queue, Album, Artist, Folder, AddTo, Unlist, Rename, Delete, Dj(u8), Tags, Unqueue, FindOnline, FindCover, FindLyrics, FindTags }
 
 /// Where Auto DJ picks from. A genre is kept by name (ids change with a rescan).
 #[derive(Clone, PartialEq, Debug)]
@@ -800,6 +801,7 @@ struct App {
     /// right-click menu
     find: Option<coverfind::CoverFind>, // the cover finder's card
     lyr_find: Option<lyricfind::LyricFind>, tag_find: Option<tagfind::TagFind>, // the lyrics and tag finders' cards
+    find_sub: bool, // the right-click menu's Find online submenu is open
     tags: Option<tagedit::TagEdit>, pick_cover: bool, // the tag editor, and its cover picker to open after the click
     quiet_until: Option<Instant>, // the folder watcher's news is let pass until then (Grovr's own tag writes)
     listen: Option<(u64, f32)>, // the track being heard and the furthest point reached in it (plays and skips)
@@ -892,7 +894,7 @@ impl App {
             pane: match env("RT_PANE").as_deref() { Some("lyrics") => Some(Pane::Lyrics), Some("queue") => Some(Pane::Queue), Some("eq") => Some(Pane::Eq), Some("keys") => Some(Pane::Keys), Some("about") => Some(Pane::About), _ => None },
             menu: env("RT_MENU").is_some(),
             queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, scan_again: false, outside_done: Default::default(), burst: None, out_drag: None, card_art: None, win_title: u64::MAX,
-            tick_ms: 250, lyr: LyrAnim::default(), wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, find: None, lyr_find: None, tag_find: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
+            tick_ms: 250, lyr: LyrAnim::default(), wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, find: None, lyr_find: None, tag_find: None, find_sub: false, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
             au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
             eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false, share: share::default_apps(), also: Vec::new() },
             rng: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)) | 1,
@@ -1834,7 +1836,7 @@ impl App {
         let cur = match &self.dj { Dj::Similar => 0, Dj::Library => 1, Dj::Genre(_) => 2, Dj::Search(_) => 3 };
         let items: Vec<(&'static str, Act)> = items.into_iter().map(|(l, k)| (&*Box::leak(format!("{}{l}", if k == cur && self.autodj { "\u{2713}  " } else { "     " }).into_boxed_str()), Act::Dj(k))).collect();
         self.dj_choices = (g, if q.is_empty() { None } else { Some(q) });
-        self.ctx = Some(CtxMenu { x, y, items, tracks: Vec::new(), album: 0, whole: true });
+        self.ctx = Some(CtxMenu { x, y, items, tracks: Vec::new(), album: 0, whole: true, qi: None });
         true
     }
     /// The queue index after `i`: the same one with repeat-one, the first again with repeat-all, else none at the end.
@@ -2081,6 +2083,7 @@ impl App {
         if self.ctx.is_some() && !matches!(c, Click::CtxItem(_)) { self.ctx = None; return true; }
         match c {
             Click::Track(t, i, list) => self.select_row(t, i, list),
+            Click::CtxItem(i) if i >= side::FIND_SUB => { if let Some(m) = self.ctx.take() { self.act(side::FIND_ACTS[(i - side::FIND_SUB).min(2)].1, m); } }
             Click::CtxItem(i) if i >= playlists::SUB => self.pl_sub_click(i - playlists::SUB),
             Click::Pl(p) => self.pl_click(p),
             Click::CtxItem(i) => { if let Some(m) = self.ctx.take() { let a = m.items[i].1; self.act(a, m); } }
@@ -2236,7 +2239,14 @@ impl App {
     fn open_ctx(&mut self, x: f32, y: f32) -> bool {
         if self.main_drop() { self.drop = None; self.hot = Hot::None; return true; }
         if self.menu { self.menu = false; }
+        let mut qi = None;
         let (tracks, album, whole) = match self.click_at(x, y) {
+            // the side pane: a queue row is that song; anywhere over the lyrics is the one playing
+            Some(Click::QueueRow(i)) => { let Some(t) = self.queue.get(i) else { return self.ctx.take().is_some() }; qi = Some(i); (vec![t], self.lib.track(t).album, false) }
+            _ if self.pane == Some(Pane::Lyrics) && x >= self.w - SIDE_W && y > TOP && y < self.h - BAR => {
+                let Some(t) = self.queue.get(self.qi) else { return self.ctx.take().is_some() };
+                (vec![t], self.lib.track(t).album, false)
+            }
             Some(Click::Track(t, i, list)) => {
                 if !self.selected.contains(&t) { self.selected.clear(); self.selected.insert(t); self.anchor = Some((list, i)); }
                 let mut v: Vec<u64> = self.selected.iter().copied().collect();
@@ -2257,15 +2267,18 @@ impl App {
         items.push(("Go to artist", Act::Artist));
         items.push(("Show in folder", Act::Folder));
         items.push(("Edit tags\u{2026}", Act::Tags));
-        items.push(("Find cover online\u{2026}", Act::FindCover));
-        items.push(("Find lyrics online\u{2026}", Act::FindLyrics));
-        items.push(("Find tags online\u{2026}", Act::FindTags));
+        items.push(("Find online", Act::FindOnline)); // a submenu: cover, lyrics, tags
+        self.find_sub = false;
         let tracks = self.pl_ctx(&mut items, tracks, x, y);
-        self.ctx = Some(CtxMenu { x, y, items, tracks, album, whole });
+        if qi.is_some_and(|i| i > self.qi) { let k = items.iter().position(|i| i.1 == Act::Album).unwrap_or(items.len()); items.insert(k, ("Remove from queue", Act::Unqueue)); }
+        self.ctx = Some(CtxMenu { x, y, items, tracks, album, whole, qi });
         true
     }
     fn act(&mut self, a: Act, m: CtxMenu) {
         match a {
+            // a queue row: played from there, as a double click does
+            Act::Play if m.qi.is_some() => { if let Some(i) = m.qi { self.dbl_click(Click::QueueRow(i)); } }
+            Act::Unqueue => { if let Some(i) = m.qi { self.unqueue(i); } }
             Act::Play => {
                 if m.whole || m.tracks.len() > 1 { self.play_list(m.tracks, 0); } else if let Some(&t) = m.tracks.first() { let c = self.pl_single(t); self.dbl_click(c); }
             }
@@ -2276,6 +2289,7 @@ impl App {
             }
             Act::AddTo | Act::Unlist | Act::Rename | Act::Delete => self.pl_act(a, m),
             Act::Tags => self.tag_open(m.tracks),
+            Act::FindOnline => { self.ctx = Some(m); self.find_sub = true; }
             Act::FindCover => self.find_open(m.album, false, Default::default()),
             Act::FindLyrics => self.lyr_open(m.tracks, Some(m.album)),
             Act::FindTags => self.tagf_open(m.album),
@@ -2299,6 +2313,16 @@ impl App {
         let at = if next { (self.qi as usize + 1).min(v.len()) } else { v.len() };
         if let Some(u) = &mut self.unshuffled { u.extend(ids.iter().copied()); }
         v.splice(at..at, ids);
+        self.queue = Queue::List(v);
+        if self.gen != 0 { self.send_next(); }
+    }
+    /// Takes the song at queue position i (after the one playing) out of the queue.
+    fn unqueue(&mut self, i: u64) {
+        if i <= self.qi || i >= self.queue.len() { return; }
+        let r = (i - self.qi) as usize;
+        let mut v = self.queue_vec(r as u64 + 1000);
+        let at = self.qi as usize + r; // (a shuffled library made a list starts at the playing song)
+        if at < v.len() { v.remove(at); }
         self.queue = Queue::List(v);
         if self.gen != 0 { self.send_next(); }
     }
@@ -3046,7 +3070,7 @@ fn main() -> Result<()> {
             println!("  phases (ms): {}", acc.iter().map(|(nm, ms)| format!("{nm} {:.1}", ms / n as f32)).collect::<Vec<_>>().join(" | "));
             // RT_SEL=<row>,<row>.. chooses Tracks-page rows; RT_CTX=x,y right-clicks there (DIPs) — for looking at both
             if let Ok(v) = std::env::var("RT_SEL") { for r in v.split(',').filter_map(|x| x.parse::<u64>().ok()) { if let Some(&t) = app.lib.ids(library::List::Tracks, r, r + 1).first() { app.selected.insert(t); } } let _ = app.render(); }
-            if let Some((x, y)) = std::env::var("RT_CTX").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))) { app.open_ctx(x, y); app.hot = Hot::Ctx(1); let _ = app.render(); }
+            if let Some((x, y)) = std::env::var("RT_CTX").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))) { app.open_ctx(x, y); app.hot = Hot::Ctx(std::env::var("RT_CTXHOT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1)); let _ = app.render(); } // RT_CTXHOT=<n>: the nth item lit (a submenu's opens)
             // RT_DROP=1 opens the Sort dropdown (its second choice under the pointer)
             if std::env::var("RT_DROP").is_ok() { app.click(Click::Sort); app.hot = Hot::Drop(1); let _ = app.render(); }
             // RT_TIP=x,y (DIPs): the pointer rests there: its tooltip, then the play bar's own redraw over it, checked

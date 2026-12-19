@@ -83,8 +83,8 @@ impl PlState {
 }
 
 /// Icons of this page, made once (their addresses key the icon sprite cache).
-struct Icons { list: icons::Icon, plus: icons::Icon, more: icons::Icon, added: icons::Icon, most: icons::Icon, recent: icons::Icon, never: icons::Icon, heart: icons::Icon, star: icons::Icon, warn: icons::Icon, search: icons::Icon }
-fn ics() -> &'static Icons {
+pub(crate) struct Icons { list: icons::Icon, plus: icons::Icon, pub(crate) more: icons::Icon, added: icons::Icon, most: icons::Icon, recent: icons::Icon, never: icons::Icon, heart: icons::Icon, star: icons::Icon, warn: icons::Icon, search: icons::Icon }
+pub(crate) fn ics() -> &'static Icons {
     static I: std::sync::OnceLock<Icons> = std::sync::OnceLock::new();
     I.get_or_init(|| Icons {
         list: icons::stroke("M3.5 6.5h11M3.5 11.5h11M3.5 16.5h6.5", 1.6, 24.0).no_round_join().with(icons::stroke("M19.5 17.2V8.2l2.2.9", 1.5, 24.0)).with(icons::circle(17.4, 17.4, 2.2, None, 24.0)),
@@ -549,7 +549,7 @@ impl App {
         if matches!(self.kind_of(id), Kind::User | Kind::Search(_)) { items.extend([("Rename", Act::Rename), ("Delete", Act::Delete)]); }
         if items.is_empty() { return false; }
         self.pl.sub = false; self.pl.ctx_row = None; self.pl.ctx_pl = Some(id);
-        self.ctx = Some(CtxMenu { x, y, items, tracks, album: 0, whole: true });
+        self.ctx = Some(CtxMenu { x, y, items, tracks, album: 0, whole: true, qi: None });
         true
     }
     /// Play on a single row of a playlist plays the playlist from it (elsewhere, its album).

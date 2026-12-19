@@ -7,6 +7,10 @@ const MENU_X: f32 = 10.0;
 const MENU_Y: f32 = 40.0;
 const MENU_W: f32 = 230.0;
 const ITEM_H: f32 = 32.0;
+/// The Find online submenu's rows (numbered from FIND_SUB in Hot::Ctx and Click::CtxItem), and its width.
+pub(crate) const FIND_SUB: usize = 1 << 17;
+pub(crate) const FIND_ACTS: [(&str, Act); 3] = [("Cover\u{2026}", Act::FindCover), ("Lyrics\u{2026}", Act::FindLyrics), ("Tags\u{2026}", Act::FindTags)];
+const FIND_W: f32 = 150.0;
 const BANDS: [&str; 10] = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
 const DROP_TEXT: f32 = 34.0; // a dropdown's names start here (the chosen one's check sits before them)
 /// Settings' pages (tabs across its window's top).
@@ -407,7 +411,8 @@ impl App {
         let mut rows = Vec::new();
         let mut y = 6.0;
         for (i, (_, a)) in m.items.iter().enumerate() {
-            if *a == Act::Album || (*a == Act::Artist && m.whole) || matches!(a, Act::Unlist | Act::Rename) { y += 7.0; } // a gap between playing and going
+            // gaps between playing, going and changing
+            if *a == Act::Album || (*a == Act::Artist && m.whole) || matches!(a, Act::Unlist | Act::Rename | Act::Tags) { y += 7.0; }
             rows.push((i, y));
             y += ITEM_H;
         }
@@ -422,6 +427,7 @@ impl App {
     pub(crate) fn ctx_item_at(&self, x: f32, y: f32) -> Option<usize> {
         let (mx, my, rows, _) = self.ctx_rows()?;
         if let Some(j) = self.pl_sub_at(mx, my, &rows, x, y) { return Some(playlists::SUB + j); }
+        if let Some((sx, sy, n)) = self.find_sub_geo(mx, my, &rows) { if (sx + 6.0..sx + FIND_W - 6.0).contains(&x) { if let Some(j) = (0..n).find(|&j| (sy + 6.0 + j as f32 * ITEM_H..sy + 6.0 + (j + 1) as f32 * ITEM_H).contains(&y)) { return Some(FIND_SUB + j); } } }
         if !(mx + 6.0..mx + CTX_W - 6.0).contains(&x) { return None; }
         rows.into_iter().find_map(|(i, ry)| (y >= my + ry && y < my + ry + ITEM_H).then_some(i))
     }
@@ -441,6 +447,38 @@ impl App {
             self.hit((x + 6.0, iy, CTX_W - 12.0, ITEM_H), Click::CtxItem(i));
         }
         self.draw_pl_sub(texts, x, y, &rows);
+        self.draw_find_sub(texts, x, y, &rows);
+    }
+    /// The Find online submenu's place: beside its item (left of the menu when there's no room on the right), and its
+    /// row count; None while it's shut.
+    fn find_sub_geo(&self, mx: f32, my: f32, rows: &[(usize, f32)]) -> Option<(f32, f32, usize)> {
+        if !self.find_sub { return None; }
+        let fi = self.ctx.as_ref()?.items.iter().position(|i| i.1 == Act::FindOnline)?;
+        let ry = rows.iter().find(|r| r.0 == fi)?.1;
+        let hh = 12.0 + FIND_ACTS.len() as f32 * ITEM_H;
+        let x = if mx + CTX_W - 2.0 + FIND_W <= self.w - 6.0 { mx + CTX_W - 2.0 } else { (mx - FIND_W + 2.0).max(6.0) };
+        let y = (my + ry - 6.0).min(self.h - BAR - Self::CTX_SHADOW - hh).max(TOP);
+        Some((x, y, FIND_ACTS.len()))
+    }
+    /// The arrow on "Find online" and, while it's open (hovering it opens it, another of the menu's items shuts it),
+    /// its submenu: cover, lyrics, tags.
+    unsafe fn draw_find_sub(&mut self, texts: &mut Vec<Text>, mx: f32, my: f32, rows: &[(usize, f32)]) {
+        let Some(fi) = self.ctx.as_ref().and_then(|m| m.items.iter().position(|i| i.1 == Act::FindOnline)) else { return };
+        if let Hot::Ctx(h) = self.hot { if h == fi { self.find_sub = true; } else if h < playlists::SUB { self.find_sub = false; } }
+        let Some(&(_, ry)) = rows.iter().find(|r| r.0 == fi) else { return };
+        if self.find_sub && self.hot != Hot::Ctx(fi) { self.rrect(mx + 6.0, my + ry, mx + CTX_W - 6.0, my + ry + ITEM_H, 5.0, 0x2a2a2a, 255); }
+        self.icon(&playlists::ics().more, mx + CTX_W - 26.0, my + ry + 11.0, 10.0, T2);
+        self.flush(texts); // the menu's names first: the submenu may lie over its edge
+        let Some((x, y, n)) = self.find_sub_geo(mx, my, rows) else { return };
+        let hh = 12.0 + n as f32 * ITEM_H;
+        for k in (1..=4).rev() { let e = k as f32 * 3.0; self.rrect(x - e * 0.5, y - e * 0.3 + 6.0, x + FIND_W + e * 0.5, y + hh + e + 4.0, 7.0 + e, 0x000000, 26); }
+        self.rrect(x, y, x + FIND_W, y + hh, 7.0, 0x1d1d1d, 255);
+        for (j, (name, _)) in FIND_ACTS.iter().enumerate() {
+            let iy = y + 6.0 + j as f32 * ITEM_H;
+            if self.hot == Hot::Ctx(FIND_SUB + j) { self.rrect(x + 6.0, iy, x + FIND_W - 6.0, iy + ITEM_H, 5.0, 0x2a2a2a, 255); }
+            texts.push(Text { s: w16(name), font: F_BODY, r: (x + 18.0, iy, x + FIND_W - 18.0, iy + ITEM_H), color: T1, right: false, spacing: false });
+            self.hit((x + 6.0, iy, FIND_W - 12.0, ITEM_H), Click::CtxItem(FIND_SUB + j));
+        }
     }
 
     /// A value with its dropdown ("Album ⌄"): a click lists the choices under it.
