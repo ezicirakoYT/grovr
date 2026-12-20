@@ -28,7 +28,10 @@ pub struct ArtistRow { pub name: String, pub n_albums: u64, pub n_tracks: u64, p
 
 /// The lists the UI shows. Each has a length and is read by rank ranges.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum List { Albums, Section(u64), Artists, Tracks, ArtistAlbums(u64), #[allow(dead_code)] ArtistTracks(u64), Folders(u64), FolderFiles(u64), Genres, GenreAlbums(u64) }
+pub enum List { Albums, Section(u64), Artists, Tracks, ArtistAlbums(u64), #[allow(dead_code)] ArtistTracks(u64), Folders(u64), FolderFiles(u64), Genres, GenreAlbums(u64), Home(Shelf, u64) }
+/// Home's rows of albums (List::Home also gives how many it shows at most).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Shelf { Added, Played, Most }
 
 /// Where Auto DJ picks from (main.rs Dj, as the library answers it).
 pub enum DjFrom<'a> { Similar(u64), Library, Genre(&'a str), Search(&'a str) }
@@ -80,6 +83,7 @@ pub struct Library {
     /// sizes no disk could hold. Never set in normal use.
     pub fake: Option<u64>,
     counts: RefCell<HashMap<List, u64>>,
+    shelves: RefCell<HashMap<Shelf, std::rc::Rc<Vec<u64>>>>, // Home's rows, made when first asked for (again after plays are written)
     albums: RefCell<HashMap<u64, Rc<AlbumRow>>>,
     tracks: RefCell<HashMap<u64, Rc<TrackRow>>>,
     artists: RefCell<HashMap<u64, Rc<ArtistRow>>>,
@@ -292,7 +296,7 @@ impl Library {
         let sections = db.prepare("SELECT name FROM sections ORDER BY id").and_then(|mut s| s.query_map([], |r| r.get(0))?.collect()).unwrap_or_default();
         let v9 = ver.parse::<u32>().unwrap_or(1) >= 9;
         let v10 = ver.parse::<u32>().unwrap_or(1) >= 10;
-        Library { db, dir, size, sections, n_albums, n_tracks, n_artists, n_genres, sort: 0, v9, v10, filtered: false, build: None, fake: std::env::var("RT_FAKE").ok().and_then(|v| v.replace(',', "").parse().ok()), counts: RefCell::default(),
+        Library { db, dir, size, sections, n_albums, n_tracks, n_artists, n_genres, sort: 0, v9, v10, filtered: false, build: None, fake: std::env::var("RT_FAKE").ok().and_then(|v| v.replace(',', "").parse().ok()), counts: RefCell::default(), shelves: RefCell::default(),
             albums: RefCell::default(), tracks: RefCell::default(), artists: RefCell::default(), genres: RefCell::default(), folders: RefCell::default(), discs: RefCell::default(), first_cover: RefCell::default(), secs: RefCell::default(), out: RefCell::default(), plays: RefCell::default() }
     }
 
@@ -470,6 +474,7 @@ impl Library {
                 _ => {}
             }
         }
+        if let List::Home(k, max) = l { return (self.shelf(k).len() as u64).min(max); }
         if let Some(&n) = self.counts.borrow().get(&l) { return n; }
         let n = match (l, self.filtered) {
             (List::Albums, false) => self.n_albums,
@@ -486,6 +491,7 @@ impl Library {
             (List::ArtistTracks(a), _) => self.q1("SELECT n_tracks FROM artists WHERE id=?", a),
             (List::Folders(f), _) => self.folder(f).n_folders,
             (List::FolderFiles(f), _) => self.folder(f).n_tracks,
+            (List::Home(..), _) => 0, // (answered above)
         };
         self.counts.borrow_mut().insert(l, n);
         n
@@ -499,6 +505,7 @@ impl Library {
     pub fn ids(&self, l: List, from: u64, to: u64) -> Vec<u64> {
         if to <= from { return Vec::new(); }
         if let (List::Tracks, false, Some(n)) = (l, self.filtered, self.fake) { return (from..to.min(n)).collect(); }
+        if let List::Home(k, max) = l { let v = self.shelf(k); return v[(from.min(max) as usize).min(v.len())..(to.min(max) as usize).min(v.len())].to_vec(); }
         let (c, sc) = (SORT_COL[self.sort], SEC_COL[self.sort]);
         let (q, key): (String, Option<u64>) = match (l, self.filtered) {
             (List::Albums, false) => (format!("SELECT id FROM albums WHERE {c} >= ?1 AND {c} < ?2 ORDER BY {c}"), None),
@@ -515,6 +522,7 @@ impl Library {
             (List::ArtistTracks(a), _) => ("SELECT track FROM artist_tracks WHERE artist = ?3 AND pos >= ?1 AND pos < ?2 ORDER BY pos".into(), Some(a)),
             (List::Folders(f), _) => ("SELECT child FROM folder_children WHERE parent = ?3 AND pos >= ?1 AND pos < ?2 ORDER BY pos".into(), Some(f)),
             (List::FolderFiles(f), _) => ("SELECT track FROM folder_tracks WHERE folder = ?3 AND pos >= ?1 AND pos < ?2 ORDER BY pos".into(), Some(f)),
+            (List::Home(..), _) => return Vec::new(), // (answered above)
         };
         let Ok(mut st) = self.db.prepare_cached(&q) else { return Vec::new() };
         let rows = match key { Some(k) => st.query_map(params![from, to, k], |r| r.get(0)).and_then(|m| m.collect()), None => st.query_map(params![from, to], |r| r.get(0)).and_then(|m| m.collect()) };
@@ -523,6 +531,7 @@ impl Library {
 
     /// Where an item sits in a list (to scroll an open album into view, to find the selected artist's row).
     pub fn rank(&self, l: List, id: u64) -> Option<u64> {
+        if let List::Home(k, max) = l { return self.shelf(k).iter().position(|&a| a == id).map(|p| p as u64).filter(|&p| p < max); }
         let (c, sc) = (SORT_COL[self.sort], SEC_COL[self.sort]);
         let q: String = match (l, self.filtered) {
             (List::Albums, false) => format!("SELECT {c} FROM albums WHERE id=?1"),
@@ -538,6 +547,7 @@ impl Library {
             (List::ArtistTracks(a), _) => format!("SELECT pos FROM artist_tracks WHERE artist={a} AND track=?1"),
             (List::Folders(f), _) => format!("SELECT pos FROM folder_children WHERE parent={f} AND child=?1"),
             (List::FolderFiles(f), _) => format!("SELECT pos FROM folder_tracks WHERE folder={f} AND track=?1"),
+            (List::Home(..), _) => return None, // (answered above)
         };
         self.db.query_row(&q, [id], |r| r.get::<_, u64>(0)).optional().ok().flatten()
     }
@@ -847,6 +857,28 @@ impl Library {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         self.plays.borrow_mut().push((track, whole, now));
     }
+    /// One of Home's rows, in its order (at most 120 albums):
+    /// - Added: the newest albums; its first ones are the latest batch (those added within a day of the newest).
+    /// - Played: the albums played most recently.
+    /// - Most: the albums played most, by the plays of their songs.
+    pub fn shelf(&self, k: Shelf) -> std::rc::Rc<Vec<u64>> {
+        if let Some(v) = self.shelves.borrow().get(&k) { return v.clone(); }
+        let q = match k {
+            Shelf::Added => "SELECT id FROM albums ORDER BY added DESC, id DESC LIMIT 120",
+            Shelf::Played => "SELECT t.album FROM user_tracks u JOIN tracks t ON t.id = u.track WHERE u.last_played > 0 GROUP BY t.album ORDER BY max(u.last_played) DESC LIMIT 120",
+            Shelf::Most => "SELECT t.album FROM user_tracks u JOIN tracks t ON t.id = u.track WHERE u.plays > 0 GROUP BY t.album ORDER BY sum(u.plays) DESC, max(u.last_played) DESC LIMIT 120",
+        };
+        let v: Vec<u64> = self.db.prepare(q).and_then(|mut s| s.query_map([], |r| r.get(0))?.collect()).unwrap_or_default();
+        let v = std::rc::Rc::new(v);
+        self.shelves.borrow_mut().insert(k, v.clone());
+        v
+    }
+    /// How many of the newest albums came in the latest batch: added within a day of the newest one.
+    pub fn latest_batch(&self) -> u64 {
+        self.db.query_row("SELECT count(*) FROM albums WHERE added >= (SELECT max(added) FROM albums) - 86400", [], |r| r.get(0)).unwrap_or(0)
+    }
+    /// Albums without a cover (Home's line of things to fix).
+    pub fn n_no_cover(&self) -> u64 { self.q1("SELECT count(*) FROM albums WHERE cover < 0", 0) }
     /// Whether plays noted at least `secs` ago are waiting to be written.
     pub fn plays_waiting(&self, secs: i64) -> bool {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -863,6 +895,7 @@ impl Library {
                 else { self.db.execute("UPDATE user_tracks SET skips = coalesce(skips, 0) + 1 WHERE track = ?1", [track]) };
         }
         let _ = self.db.execute_batch("COMMIT");
+        self.shelves.borrow_mut().clear(); // Home's played rows change with them
     }
     /// A smart list's tracks (at most `max`), in its order.
     pub fn smart(&self, k: Smart, max: u64) -> Vec<u64> {

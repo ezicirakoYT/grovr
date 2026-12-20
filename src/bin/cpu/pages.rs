@@ -156,7 +156,7 @@ impl App {
     // ---------- Albums: one full-page grid
 
     /// A panel just opened by a click: scroll down only as far as it takes to show all of it (never past its row).
-    fn show_open_panel(&mut self, g: &grid::Grid, r: Region, view_top: f32, view_bottom: f32, row_gap: f32) {
+    pub(crate) fn show_open_panel(&mut self, g: &grid::Grid, r: Region, view_top: f32, view_bottom: f32, row_gap: f32) {
         if !std::mem::take(&mut self.show_panel) { return; }
         let Some((row, p)) = &g.panel else { return };
         let i = r as usize;
@@ -169,7 +169,7 @@ impl App {
     /// After a cover was clicked: the scroll that puts it on the same screen row it was on (a panel closing above it
     /// would otherwise pull it up), to the device pixel. At the very top or end of the page the scroll can only go so
     /// far: there it stops, and the cover moves by what's left (no blank room is added).
-    fn hold_tile(&mut self, g: &grid::Grid, list: List, r: Region, top: f32) {
+    pub(crate) fn hold_tile(&mut self, g: &grid::Grid, list: List, r: Region, top: f32) {
         let Some((al, y)) = self.tile_hold.take() else { return };
         let Some(rank) = self.lib.rank(list, al) else { return };
         let content = g.row_y(rank / g.cols);

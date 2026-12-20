@@ -32,6 +32,8 @@ pub struct Grid {
     pub panel: Option<(u64, PanelGeo)>, // the row the panel follows, and the panel
     pub shift: Fx, // how much the rows after the panel move down
     pub bottom: Fx,
+    /// Added to its tiles' ranks in their clicks (Home: which row a tile is in).
+    pub tag: u64,
 }
 /// What the second line under a cover says.
 #[derive(Clone, Copy, PartialEq)]
@@ -112,7 +114,7 @@ impl App {
         let tw = (w - (cols as f32 - 1.0) * gap_x) / cols as f32;
         let th = tw + 48.0;
         let step = self.fx(th + gap_y);
-        let mut g = Grid { list, n, x, y0, cols, tw, th, gap_x, step, panel: None, shift: 0, bottom: y0 };
+        let mut g = Grid { list, n, x, y0, cols, tw, th, gap_x, step, panel: None, shift: 0, bottom: y0, tag: 0 };
         if let Some((o, rank)) = open.and_then(|o| self.lib.rank(list, o).map(|r| (o, r))) {
             let (row, col) = (rank / cols, rank % cols);
             // the mockup: margin-top -8 on the panel, grid gap 26 → the panel starts 18 below its row
@@ -168,7 +170,7 @@ impl App {
                 }
                 continue;
             }
-            self.hit((x, y, g.tw, g.th), Click::Tile(al, rank));
+            self.hit((x, y, g.tw, g.th), Click::Tile(al, rank | g.tag));
             // in a glide frame, a tile wholly outside the strip is already on screen (moved there with the pixels)
             if !self.fresh(y - 6.0, y + g.th + 6.0) {
                 if let Some(c) = self.tiles.get_mut(&al) { c.used = self.frame; }

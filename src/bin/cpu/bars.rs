@@ -231,8 +231,9 @@ impl App {
         let mut x = 52.0; // after the mark
         for k in 0..TABS.len() {
             let tw = self.text_w(&self.tab_label(k), F_TAB);
-            self.tab_x.push((x, x + tw + 20.0));
-            x += tw + 26.0;
+            // each tab: its label and 8 DIPs either side to click on; 16 between labels
+            self.tab_x.push((x, x + tw + 16.0));
+            x += tw + 16.0;
         }
         let count = self.count_label().map(|c| self.text_w(&w16(&c), F_SMALL)).unwrap_or(0.0);
         self.head_w = (count, self.text_w(&w16("Sort"), F_SMALL), self.text_w(&w16(SORTS[self.sort]), F_SMALL), 0.0);
@@ -292,7 +293,7 @@ impl App {
         for k in 0..TABS.len() {
             let on = TABS[k].0 == self.tab;
             let (a, b) = self.tab_x[k];
-            self.text(Text { s: self.tab_label(k), font: F_TAB, r: (a + 10.0, 0.0, b + 10.0, TOP), color: if on { T1 } else { T3 }, right: false, spacing: true });
+            self.text(Text { s: self.tab_label(k), font: F_TAB, r: (a + 8.0, 0.0, b + 8.0, TOP), color: if on { T1 } else { T3 }, right: false, spacing: true });
         }
         // the page's count after the tabs, the sort control before shuffle (and the measuring readout between them)
         let count_r = tabs_end + 24.0 + self.head_w.0;

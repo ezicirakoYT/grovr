@@ -45,6 +45,8 @@ mod card;
 mod lyricfind;
 mod tagfind;
 mod draw;
+mod home;
+use home::HOME;
 use library::Library;
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -71,7 +73,7 @@ const PAD: f32 = 32.0;
 const GENRES: usize = 5;
 /// Where the genre page's albums start (under its name and line).
 const HEAD_G: f32 = 18.0 + 34.0 + 2.0 + 20.0 + 26.0;
-const TABS: [(usize, &str); 6] = [(0, "Albums"), (1, "Artists"), (GENRES, "Genres"), (3, "Tracks"), (2, "Folders"), (playlists::TAB, "Playlists")];
+const TABS: [(usize, &str); 7] = [(HOME, "Home"), (0, "Albums"), (1, "Artists"), (GENRES, "Genres"), (3, "Tracks"), (2, "Folders"), (playlists::TAB, "Playlists")];
 const TILE_MIN: f32 = 168.0;
 const GAP_X: f32 = 22.0;
 const GAP_Y: f32 = 26.0;
@@ -652,7 +654,8 @@ enum Click {
     TagField(u8), TagCover(u8), TagSave, TagCancel,
     CoverTile(u8), CoverSearch, CoverUse, CoverNext, CoverCancel,
     LyrRow(u32), LyrTick(u32), LyrSave, LyrCancel, // the lyrics finder's song, its tick, Save, Cancel
-    TagfRel(u8), TagfField(u8), TagfSearch, TagfApply, TagfCancel, // the tag finder's release, kind of change, Search, Apply, Cancel
+    TagfRel(u8), TagfField(u8), TagfSearch, TagfApply, TagfCancel,
+    HomeAll, HomeCovers, // Home: All recently added; Find covers // the tag finder's release, kind of change, Search, Apply, Cancel
     // the cover finder's results, Search, Use this cover, Next without a cover, Cancel
     // the tag editor's field, cover buttons (0 change, 1 remove), Save, Cancel // the search box's ×, a suggestion, a recent search's ×, the suggestions' surface
     // Tile: an album and its rank in the grid's list
@@ -803,7 +806,8 @@ struct App {
     /// right-click menu
     find: Option<coverfind::CoverFind>, // the cover finder's card
     lyr_find: Option<lyricfind::LyricFind>, tag_find: Option<tagfind::TagFind>, // the lyrics and tag finders' cards
-    find_sub: bool, // the right-click menu's Find online submenu is open
+    find_sub: bool,
+    home_open: Option<(u8, u64)>, // Home: the row and album whose panel is open // the right-click menu's Find online submenu is open
     tags: Option<tagedit::TagEdit>, pick_cover: bool, // the tag editor, and its cover picker to open after the click
     quiet_until: Option<Instant>, // the folder watcher's news is let pass until then (Grovr's own tag writes)
     listen: Option<(u64, f32)>, // the track being heard and the furthest point reached in it (plays and skips)
@@ -896,7 +900,7 @@ impl App {
             pane: match env("RT_PANE").as_deref() { Some("lyrics") => Some(Pane::Lyrics), Some("queue") => Some(Pane::Queue), Some("eq") => Some(Pane::Eq), Some("keys") => Some(Pane::Keys), Some("about") => Some(Pane::About), _ => None },
             menu: env("RT_MENU").is_some(),
             queue: Queue::List(queue), qi: qi as u64, pos_s: if bench { 45.0 } else { 0.0 }, playing: bench, scan_again: false, outside_done: Default::default(), burst: None, out_drag: None, card_art: None, win_title: u64::MAX,
-            tick_ms: 250, lyr: LyrAnim::default(), wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, find: None, lyr_find: None, tag_find: None, find_sub: false, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
+            tick_ms: 250, lyr: LyrAnim::default(), wheel_dirty: None, drag_log: (0, 0, 0.0, None), tags: None, find: None, lyr_find: None, tag_find: None, find_sub: false, home_open: None, pick_cover: false, quiet_until: None, listen: None, pick_folder: false, setwin: None, scan_prog: None, scan_msg: String::new(), bg_img: None, selected: HashSet::new(), anchor: None, ctx: None, drop: None, sel_albums: HashMap::new(), album_anchor: None, album_list: None, dbl_tile: false,
             au: audio::Engine::new(hwnd), gen: 0, au_started: false, next_q: None, errs: 0, synced: None, shuffle: false, repeat: 0, vol: 0.62, muted: false, unshuffled: None, dj_choices: (None, None), autodj: false, dj: Dj::Similar,
             eq: [0; 10], eq_on: false, prefs: Prefs { gapless: true, replay: 2, device: None, exclusive: false, bg: 0, bg_path: String::new(), folders: Vec::new(), discord: false, share: share::default_apps(), also: Vec::new() },
             rng: (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)) | 1,
@@ -1272,7 +1276,7 @@ impl App {
     unsafe fn measure(&self, s: &[u16], font: usize) -> f32 {
         let Ok(lay) = self.dw.CreateTextLayout(s, &self.fonts[font].left, 4000.0, 40.0) else { return 0.0 };
         if font == F_TAB || font == F_CAPS {
-            if let Ok(l1) = lay.cast::<IDWriteTextLayout1>() { let _ = l1.SetCharacterSpacing(0.0, if font == F_TAB { 0.75 } else { 0.6 }, 0.0, DWRITE_TEXT_RANGE { startPosition: 0, length: s.len() as u32 }); }
+            if let Ok(l1) = lay.cast::<IDWriteTextLayout1>() { let _ = l1.SetCharacterSpacing(0.0, if font == F_TAB { 0.5 } else { 0.6 }, 0.0, DWRITE_TEXT_RANGE { startPosition: 0, length: s.len() as u32 }); }
         }
         let mut m = DWRITE_TEXT_METRICS::default();
         let _ = lay.GetMetrics(&mut m);
@@ -1363,7 +1367,7 @@ impl App {
         self.prefetch.clear();
         self.paging = true;
         self.text_clip = Some((TOP, self.h - BAR));
-        match self.tab { 0 => self.page_albums(), 1 => self.page_artists(), 2 => self.page_folders(), 3 => self.page_tracks(), GENRES => self.page_genres(), _ => self.page_playlists() }
+        match self.tab { HOME => self.page_home(), 0 => self.page_albums(), 1 => self.page_artists(), 2 => self.page_folders(), 3 => self.page_tracks(), GENRES => self.page_genres(), _ => self.page_playlists() }
         self.text_clip = Some((TOP, self.h - BAR));
         self.flush();
         self.text_clip = None;
@@ -1885,7 +1889,7 @@ impl App {
         self.shuffle = flag("shuffle", false);
         self.autodj = flag("autodj", false);
         self.dj = match get("dj").as_deref() { Some("library") => Dj::Library, Some(x) if x.starts_with("genre:") => Dj::Genre(x[6..].into()), Some(x) if x.starts_with("search:") => Dj::Search(x[7..].into()), _ => Dj::Similar };
-        if std::env::var("RT_TAB").is_err() { if let Some(v) = num("tab") { self.tab = (v as usize).min(GENRES); } }
+        if std::env::var("RT_TAB").is_err() { if let Some(v) = num("tab") { self.tab = if v as usize == HOME { HOME } else { (v as usize).min(GENRES) }; } }
         let n = self.lib.n_tracks;
         let queue = match get("queue") {
             Some(q) if q.starts_with('L') => Some(Queue::List(q[1..].split(',').filter_map(|x| x.parse().ok()).filter(|&t| t < n).collect())),
@@ -1923,7 +1927,7 @@ impl App {
     fn select_tab(&mut self, i: usize) {
         if self.tab == i { return; }
         self.sel_albums.clear(); self.album_anchor = None;
-        self.tab = i; self.open = None; self.jump(Region::Main, 0); self.art_sel = None; self.art_alb = None; self.jump(Region::Detail, 0); self.list_reveal = true; self.goto = None;
+        self.tab = i; self.open = None; self.home_open = None; self.jump(Region::Main, 0); self.art_sel = None; self.art_alb = None; self.jump(Region::Detail, 0); self.list_reveal = true; self.goto = None;
     }
 
     /// A single click (mouse up on the same target). Returns true when the frame must be redrawn.
@@ -1976,10 +1980,14 @@ impl App {
                 if self.select_tile(i, rank) {
                     // the cover stays exactly where it is on screen, whatever opens or closes above it
                     self.tile_hold = self.hits.iter().chain(self.page_hits.iter()).find(|(_, c)| matches!(c, Click::Tile(a, _) if *a == i)).map(|(r, _)| (i, r.1));
-                    if self.tab == 1 || self.tab == GENRES { self.art_alb = Some(i); } else { self.open = Some(i); }
+                    if self.tab == HOME { self.home_open = Some(((rank >> home::ROW_BIT) as u8).wrapping_sub(1)).map(|k| (k, i)); }
+                    else if self.tab == 1 || self.tab == GENRES { self.art_alb = Some(i); } else { self.open = Some(i); }
                 }
             }
-            Click::PanelClose => { if self.tab == 1 || self.tab == GENRES { self.art_alb = None } else { self.open = None } }
+            Click::PanelClose => { if self.tab == HOME { self.home_open = None } else if self.tab == 1 || self.tab == GENRES { self.art_alb = None } else { self.open = None } }
+            // Home: all the recently added albums (Albums, newest first); the albums without a cover, one after another
+            Click::HomeAll => { self.select_tab(0); if self.sort != 3 { self.sort = 3; self.apply_query(); } self.jump(Region::Main, 0); }
+            Click::HomeCovers => { if let Some(a) = self.lib.next_without_cover(u64::MAX, &Default::default()) { self.find_open(a, true, Default::default()); } }
             Click::PanelPlay(a) => {
                 if self.cur_album() == a { self.toggle_play(); } else { let t = self.lib.album_tracks(a); self.play_list(t, 0); }
             }
@@ -2065,7 +2073,7 @@ impl App {
     /// A click on nothing in the page (between covers, below them): the open album panel closes.
     fn close_panel_at(&mut self, x: f32, y: f32) -> bool {
         if self.ctx.is_some() || y <= TOP || y >= self.h - BAR || (self.pane.is_some() && x >= self.w - SIDE_W) { return false; }
-        if self.tab == 1 || self.tab == GENRES { self.art_alb.take().is_some() } else if self.tab == 0 { self.open.take().is_some() } else { false }
+        if self.tab == 1 || self.tab == GENRES { self.art_alb.take().is_some() } else if self.tab == 0 { self.open.take().is_some() } else if self.tab == HOME { self.home_open.take().is_some() } else { false }
     }
     /// The chosen albums in the grid's order.
     pub(crate) fn chosen_albums(&self) -> Vec<u64> { let mut v: Vec<(u64, u64)> = self.sel_albums.iter().map(|(&a, &r)| (r, a)).collect(); v.sort_unstable(); v.into_iter().map(|x| x.1).collect() }
@@ -2303,6 +2311,7 @@ impl App {
             else if self.pane.is_some() { self.pane = None; }
             else if !self.sel_albums.is_empty() { self.sel_albums.clear(); self.album_anchor = None; }
             else if (self.tab == 1 || self.tab == GENRES) && self.art_alb.is_some() { self.art_alb = None; }
+            else if self.tab == HOME && self.home_open.is_some() { self.home_open = None; }
             else if self.tab != 1 && self.open.is_some() { self.open = None; }
             self.focus = false;
             return true;
