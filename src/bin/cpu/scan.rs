@@ -419,6 +419,25 @@ unsafe fn make_cover(wic: &IWICImagingFactory, src: &CoverSrc, out: &Path) -> bo
 }
 enum CoverSrc { File(PathBuf), Bytes(Vec<u8>) }
 
+/// A file's size and modified time (100 ns ticks) — what says it hasn't changed since it was read; (-1, -1) when it
+/// can't be looked at. A cue sheet's track is its audio file's.
+fn stamp(p: &Path) -> (i64, i64) {
+    let Ok(m) = std::fs::metadata(crate::dec::split_sub(p).0) else { return (-1, -1) };
+    let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| (d.as_nanos() / 100) as i64).unwrap_or(-1);
+    (m.len() as i64, t)
+}
+/// The tags every file had at the last scan, by its path, with its stamp then — when that library was written by
+/// this same scanner (a newer one may read files differently: it reads them all again).
+fn prior_tags(dir: &Path) -> HashMap<String, ((i64, i64), Meta)> {
+    let Ok(o) = Connection::open_with_flags(dir.join("library.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return HashMap::new() };
+    let v: String = o.query_row("SELECT value FROM meta WHERE key='version'", [], |r| r.get(0)).unwrap_or_default();
+    if v != VERSION.to_string() { return HashMap::new(); }
+    let Ok(mut st) = o.prepare("SELECT path, size, mtime, ok, title, artist, album, aa, aa_exact, year, genre, disc, no, secs FROM files") else { return HashMap::new() };
+    st.query_map([], |r| Ok((r.get::<_, String>(0)?, ((r.get(1)?, r.get(2)?), Meta {
+        ok: r.get(3)?, title: r.get(4)?, artist: r.get(5)?, album: r.get(6)?, aa: r.get(7)?, aa_exact: r.get(8)?, year: r.get(9)?, genre: r.get(10)?,
+        disc: r.get(11)?, no: r.get(12)?, secs: r.get(13)?,
+    })))).map(|rows| rows.flatten().collect()).unwrap_or_default()
+}
 fn mtime(p: &Path) -> i64 { std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
 /// Every audio file under a folder, in name order. Hidden folders (".") are skipped, and so is the folder that holds
@@ -520,6 +539,9 @@ struct Track { path: PathBuf, m: Meta, album: usize, title: String, artist: Stri
 
 fn run(folders: &[PathBuf], dir: &Path, prog: &Progress) -> Result<(), String> {
     // 1. the files, grouped into albums by folder (a Disc 2 folder belongs to the album above it)
+    // testing: RT_SCANTIME prints how long each phase took
+    let (t0, marks) = (std::time::Instant::now(), std::cell::RefCell::new(Vec::<f32>::new()));
+    let mark = || marks.borrow_mut().push(t0.elapsed().as_secs_f32());
     prog.phase.store(1, Relaxed);
     let mut files = Vec::new();
     let mut sections: Vec<String> = Vec::new();
@@ -546,27 +568,36 @@ fn run(folders: &[PathBuf], dir: &Path, prog: &Progress) -> Result<(), String> {
     }
     if files.is_empty() { return Err("No music files found in the chosen folders.".into()); }
     // 2. tags and lengths, on a few threads (the disk is the limit)
+    mark();
     prog.phase.store(2, Relaxed);
     prog.total.store(files.len() as u64, Relaxed);
     prog.done.store(0, Relaxed);
-    let next = AtomicU64::new(0);
-    let metas: Vec<std::sync::Mutex<Meta>> = (0..files.len()).map(|_| std::sync::Mutex::new(Meta::default())).collect();
+    //    A file whose size and modified time are what they were at the last scan (by this same scanner) keeps the
+    //    tags read then: only new and changed files are opened.
+    let prior = prior_tags(dir);
+    let (next, reused) = (AtomicU64::new(0), AtomicU64::new(0));
+    let metas: Vec<std::sync::Mutex<(Meta, (i64, i64))>> = (0..files.len()).map(|_| std::sync::Mutex::new((Meta::default(), (-1, -1)))).collect();
     std::thread::scope(|sc| {
         for _ in 0..4 {
             sc.spawn(|| loop {
                 let i = next.fetch_add(1, Relaxed) as usize;
                 if i >= files.len() { break; }
-                *metas[i].lock().unwrap() = read(&files[i], false).0;
+                let st = stamp(&files[i]);
+                let m = match prior.get(&*files[i].to_string_lossy()) {
+                    Some((was, m)) if *was == st && st.0 >= 0 => { reused.fetch_add(1, Relaxed); m.clone() }
+                    _ => read(&files[i], false).0,
+                };
+                *metas[i].lock().unwrap() = (m, st);
                 prog.done.fetch_add(1, Relaxed);
             });
         }
     });
-    let metas: Vec<Meta> = metas.into_iter().map(|m| m.into_inner().unwrap()).collect();
+    let (metas, stamps): (Vec<Meta>, Vec<(i64, i64)>) = metas.into_iter().map(|m| m.into_inner().unwrap()).unzip();
+    let reused = reused.into_inner();
     // files that couldn't be read (the Playlists tab's "Unreadable files" lists them)
     let problems: Vec<(PathBuf, &str)> = files.iter().zip(&metas).filter(|(_, m)| !m.ok).map(|(p, _)| (p.clone(), if std::fs::metadata(crate::dec::split_sub(p).0).map(|m| m.len() == 0).unwrap_or(true) { "empty file" } else { "can't be read" })).collect();
     let idx: HashMap<&Path, usize> = files.iter().enumerate().map(|(i, p)| (p.as_path(), i)).collect();
-    let mut size = 0u64;
-    for p in &files { size += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0); }
+    let size: u64 = files.iter().zip(&stamps).filter(|(p, _)| crate::dec::split_sub(p).1.is_none()).map(|(_, st)| st.0.max(0) as u64).sum();
     // albums: the most common album tag (else the folder's name without its year), artist, year
     let mut albums: Vec<Album> = Vec::new();
     let mut tracks: Vec<Track> = Vec::new();
@@ -599,6 +630,7 @@ fn run(folders: &[PathBuf], dir: &Path, prog: &Progress) -> Result<(), String> {
     //    has none, or when its picture is one several albums share (a series' generic cover copied into each
     //    release's folder). Kept between scans under a number made from the folder and the choice, rebuilt only when
     //    the source is newer.
+    mark();
     prog.phase.store(3, Relaxed);
     prog.total.store(albums.len() as u64, Relaxed);
     prog.done.store(0, Relaxed);
@@ -667,8 +699,13 @@ fn run(folders: &[PathBuf], dir: &Path, prog: &Progress) -> Result<(), String> {
         }
     });
     for (a, c) in albums.iter_mut().zip(covers) { a.cover = c.into_inner().unwrap(); }
+    mark();
     prog.phase.store(4, Relaxed);
-    write(dir, folders, &sections, &albums, &tracks, size, &problems)
+    let known: Vec<(&Path, (i64, i64), &Meta)> = files.iter().zip(&stamps).zip(&metas).map(|((p, st), m)| (p.as_path(), *st, m)).collect();
+    let r = write(dir, folders, &sections, &albums, &tracks, size, &problems, &known);
+    mark();
+    if std::env::var("RT_SCANTIME").is_ok() { let m = marks.borrow(); let d = |k: usize| m[k] - if k == 0 { 0.0 } else { m[k - 1] }; eprintln!("walk {:.2} s · tags {:.2} s ({reused} of {} files unchanged) · covers {:.2} s · write {:.2} s", d(0), d(1), files.len(), d(2), d(3)); }
+    r
 }
 
 /// The album folder's own picture: one named cover, folder or front first, else the first that isn't a spectrogram.
@@ -707,6 +744,7 @@ CREATE TABLE user_tracks(track INTEGER PRIMARY KEY, loved INTEGER DEFAULT 0, rat
 CREATE TABLE genres(id INTEGER PRIMARY KEY, name TEXT, nn TEXT, n_albums INTEGER, n_tracks INTEGER, cover INTEGER);
 CREATE TABLE genre_albums(genre INTEGER, pos INTEGER, album INTEGER, PRIMARY KEY(genre, pos)) WITHOUT ROWID;
 CREATE TABLE problems(path TEXT, why TEXT);
+CREATE TABLE files(path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, ok INTEGER, title TEXT, artist TEXT, album TEXT, aa TEXT, aa_exact INTEGER, year TEXT, genre TEXT, disc INTEGER, no INTEGER, secs REAL) WITHOUT ROWID;
 CREATE TABLE folders(id INTEGER PRIMARY KEY, parent INTEGER, name TEXT, n_folders INTEGER, n_tracks INTEGER, n_all INTEGER, album INTEGER, cover_album INTEGER);
 CREATE TABLE folder_children(parent INTEGER, pos INTEGER, child INTEGER, PRIMARY KEY(parent, pos)) WITHOUT ROWID;
 CREATE TABLE folder_tracks(folder INTEGER, pos INTEGER, track INTEGER, name TEXT, PRIMARY KEY(folder, pos)) WITHOUT ROWID;
@@ -747,7 +785,7 @@ fn artist_key(n: &str) -> String {
     if k.starts_with("variousartist") { "variousartists".into() } else { k }
 }
 
-fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Album], src_tracks: &[Track], size: u64, problems: &[(PathBuf, &str)]) -> Result<(), String> {
+fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Album], src_tracks: &[Track], size: u64, problems: &[(PathBuf, &str)], known: &[(&Path, (i64, i64), &Meta)]) -> Result<(), String> {
     let e = |x: rusqlite::Error| x.to_string();
     let yr = |y: &str| if y.is_empty() { "9999".to_string() } else { y.to_string() };
     // albums in the Artist order (unknown artist last, then artist, year, title): their ids
@@ -982,6 +1020,13 @@ fn write(dir: &Path, folders: &[PathBuf], sections: &[String], src_albums: &[Alb
         for (k, v) in &state { ss.execute(params![k, v]).map_err(e)?; }
         let paths: Vec<(&Path, u64)> = tracks.iter().enumerate().map(|(i, t)| (t.path.as_path(), i as u64)).collect();
         crate::playlists::carry(&db, old.as_ref(), folders, &paths).map_err(e)?; // playlists: the user's carried over, .m3u files read again
+    }
+    {
+        // every file's tags as read, with its size and modified time (the next scan reuses them when those match)
+        let mut sf = db.prepare("INSERT OR REPLACE INTO files VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)").map_err(e)?;
+        for (p, (size, mtime), m) in known {
+            sf.execute(params![p.to_string_lossy(), size, mtime, m.ok, m.title, m.artist, m.album, m.aa, m.aa_exact, m.year, m.genre, m.disc, m.no, m.secs]).map_err(e)?;
+        }
     }
     db.execute_batch("COMMIT").map_err(e)?;
     db.execute_batch(INDEXES).map_err(e)?;
