@@ -190,9 +190,7 @@ impl App {
 
     /// The card's box (l, t, r, b) and each field's box (l, t, r) under its label.
     fn tag_geo(&self) -> ((f32, f32, f32, f32), Vec<(f32, f32, f32)>) {
-        let (cw, ch) = ((self.w - 80.0).min(780.0), (self.h - 60.0).min(560.0));
-        let (l, t) = (((self.w - cw) / 2.0).round(), ((self.h - ch) / 2.0).round());
-        let (r, b) = (l + cw, t + ch);
+        let (l, t, r, b) = self.card_box(780.0, 560.0);
         let (fl, fr) = (l + 28.0, r - 28.0 - 200.0 - 28.0); // the fields' column (the cover's is on the right)
         let row = |k: f32| t + 78.0 + k * 54.0 + 18.0;
         let third = (fr - fl - 24.0) / 3.0;
@@ -217,9 +215,9 @@ impl App {
         if let Some(TagEdit { cover: CoverEdit::Replace(bytes, img), .. }) = &mut self.tags {
             if img.as_ref().map_or(true, |x| x.0 != cpx) { *img = decode_fill(&wic, bytes, cpx, cpx, 0.5).map(|p| (cpx, p)); }
         }
-        // the page dimmed, and nothing under the card answers the pointer
-        self.rrect(0.0, 0.0, self.w, self.h, 0.0, 0x000000, 150);
-        self.hit((0.0, 0.0, self.w, self.h), Click::Block);
+        // everything above the play bar dimmed, and nothing there but the card answers the pointer (the bar stays live)
+        self.rrect(0.0, 0.0, self.w, self.h - BAR, 0.0, 0x000000, 150);
+        self.hit((0.0, 0.0, self.w, self.h - BAR), Click::Block);
         for k in (1..=5).rev() { let e = k as f32 * 4.0; self.rrect(l - e * 0.5, t - e * 0.3 + 8.0, r + e * 0.5, b + e + 6.0, 12.0 + e, 0x000000, 30); }
         self.rrect(l, t, r, b, 12.0, 0x1c1c1c, 255);
         // what's being edited

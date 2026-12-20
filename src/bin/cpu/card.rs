@@ -42,17 +42,19 @@ impl Line {
 }
 
 impl App {
-    /// A card's box: at most w × h DIPs, centred, 40 / 30 DIPs clear of the window's edges.
+    /// A card's box: at most w × h DIPs, centred over the page above the play bar (which stays live: it redraws on its
+    /// own while music plays), 40 DIPs clear of the sides and 28 of the bar and the top (its shadow fits).
     pub(crate) fn card_box(&self, w: f32, h: f32) -> (f32, f32, f32, f32) {
-        let (cw, ch) = ((self.w - 80.0).min(w), (self.h - 60.0).min(h));
-        let (l, t) = (((self.w - cw) / 2.0).round(), ((self.h - ch) / 2.0).round());
+        let avail = self.h - BAR;
+        let (cw, ch) = ((self.w - 80.0).min(w), (avail - 56.0).min(h).max(120.0));
+        let (l, t) = (((self.w - cw) / 2.0).round(), ((avail - ch) / 2.0).round().max(TOP));
         (l, t, l + cw, t + ch)
     }
-    /// The page dimmed (nothing under the card answers the pointer), the card with its shadow, its title and the line
-    /// under it, and its × (answering `close` when given).
+    /// Everything above the play bar dimmed (nothing there but the card answers the pointer; the bar stays live and
+    /// lit), the card with its shadow, its title and the line under it, and its × (answering `close` when given).
     pub(crate) unsafe fn card_frame(&mut self, (l, t, r, b): (f32, f32, f32, f32), title: &str, sub: &str, close: Option<Click>) {
-        self.rrect(0.0, 0.0, self.w, self.h, 0.0, 0x000000, 150);
-        self.hit((0.0, 0.0, self.w, self.h), Click::Block);
+        self.rrect(0.0, 0.0, self.w, self.h - BAR, 0.0, 0x000000, 150);
+        self.hit((0.0, 0.0, self.w, self.h - BAR), Click::Block);
         for k in (1..=5).rev() { let e = k as f32 * 4.0; self.rrect(l - e * 0.5, t - e * 0.3 + 8.0, r + e * 0.5, b + e + 6.0, 12.0 + e, 0x000000, 30); }
         self.rrect(l, t, r, b, 12.0, 0x1c1c1c, 255);
         self.text(Text { s: w16(title), font: F_PANEL_TITLE, r: (l + 28.0, t + 20.0, r - 60.0, t + 46.0), color: T1, right: false, spacing: false });
